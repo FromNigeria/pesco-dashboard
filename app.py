@@ -405,35 +405,58 @@ def kpis(month):
 st.markdown("""
 <style>
 .pesco-hero {
-  padding: 1.25rem 1.5rem; border-radius: 18px; margin: .25rem 0 1rem 0;
-  background: linear-gradient(115deg, #102a43 0%, #155e75 55%, #0f766e 100%);
-  color: #fff; box-shadow: 0 8px 24px rgba(15, 45, 65, .16);
+  padding: 1.35rem 1.6rem; border-radius: 20px; margin: .25rem 0 1rem 0;
+  background: linear-gradient(118deg, #102a43 0%, #155e75 58%, #0f766e 100%);
+  color: #fff; box-shadow: 0 9px 26px rgba(15,45,65,.17);
 }
-.pesco-hero h1 { color:#fff; margin:0; font-size:1.85rem; font-weight:750; }
-.pesco-hero p { color:#d9f2f0; margin:.35rem 0 0 0; font-size:.92rem; }
-.pesco-kpi { border:1px solid rgba(120,140,160,.24); border-radius:15px;
-  padding:1rem 1.05rem; min-height:118px; background:var(--secondary-background-color);
-  box-shadow:0 3px 12px rgba(0,0,0,.045); }
-.pesco-kpi .k-label { color:var(--text-color); opacity:.72; font-size:.82rem; font-weight:650; }
-.pesco-kpi .k-value { color:var(--text-color); font-size:1.55rem; font-weight:760; margin-top:.45rem; line-height:1.2; }
-.pesco-kpi .k-note { color:var(--text-color); opacity:.62; font-size:.72rem; margin-top:.35rem; }
+.pesco-hero h1 { color:#fff; margin:0; font-size:1.9rem; font-weight:800; letter-spacing:-.035em; }
+.pesco-hero p { color:#d9f2f0; margin:.42rem 0 0 0; font-size:.9rem; }
+.pesco-kpi {
+  border:1px solid rgba(120,140,160,.24); border-radius:16px; padding:1rem 1.05rem;
+  min-height:132px; background:var(--secondary-background-color);
+  box-shadow:0 4px 14px rgba(0,0,0,.055); position:relative; overflow:hidden;
+}
+.pesco-kpi:before { content:""; position:absolute; left:0; top:0; bottom:0; width:4px; background:#0f766e; }
+.pesco-kpi .k-label { color:var(--text-color); opacity:.7; font-size:.76rem; font-weight:750; letter-spacing:.055em; }
+.pesco-kpi .k-value { color:var(--text-color); font-size:clamp(1.12rem,1.65vw,1.62rem); font-weight:820; margin-top:.5rem; line-height:1.18; overflow-wrap:anywhere; }
+.pesco-kpi .k-note { color:var(--text-color); opacity:.62; font-size:.7rem; margin-top:.38rem; }
+.pesco-kpi .k-delta { display:inline-flex; align-items:center; gap:.25rem; margin-top:.55rem; padding:.2rem .48rem; border-radius:999px; font-size:.72rem; font-weight:750; }
+.pesco-kpi .up { color:#087443; background:rgba(16,185,129,.13); }
+.pesco-kpi .down { color:#b42318; background:rgba(239,68,68,.12); }
+.pesco-kpi .flat { color:var(--text-color); background:rgba(120,130,140,.13); }
+@media (prefers-color-scheme: dark) {
+ .pesco-kpi .up {color:#6ee7b7}.pesco-kpi .down {color:#fca5a5}
+}
 </style>
 """, unsafe_allow_html=True)
+
+def render_kpi(label, value, note="", delta_pct=None, delta_label="vs previous month"):
+    """Consistent KPI card; delta is a percentage change, not an absolute change."""
+    delta_html = ""
+    if delta_pct is not None and pd.notna(delta_pct):
+        cls = "up" if delta_pct > 0.00001 else ("down" if delta_pct < -0.00001 else "flat")
+        arrow = "▲" if delta_pct > 0.00001 else ("▼" if delta_pct < -0.00001 else "●")
+        delta_html = f'<div class="k-delta {cls}">{arrow}&nbsp;{delta_pct:+.1f}%&nbsp;<span style="font-weight:500;opacity:.8">{delta_label}</span></div>'
+    elif delta_label:
+        delta_html = f'<div class="k-delta flat">—&nbsp; No comparison available</div>'
+    st.markdown(
+        f'<div class="pesco-kpi"><div class="k-label">{label}</div>'
+        f'<div class="k-value">{value}</div><div class="k-note">{note}</div>{delta_html}</div>',
+        unsafe_allow_html=True
+    )
 
 rng_src = s["Date"] if not s.empty else (t["Date"] if t is not None and not t.empty else pd.Series(dtype="datetime64[ns]"))
 range_text = f"{rng_src.min():%d %b %Y} – {rng_src.max():%d %b %Y}" if not rng_src.empty else "No date range available"
 st.markdown(f"""
 <div class="pesco-hero">
-  <h1>🛒 PESCO MART | Sales & Performance</h1>
+  <h1>🛒 PESCO MART | Sales &amp; Performance</h1>
   <p>{month_sel} &nbsp;·&nbsp; {', '.join(loc_sel)} &nbsp;·&nbsp; {range_text}</p>
 </div>
 """, unsafe_allow_html=True)
 if prod_q:
     st.caption("Product filter is active. Sales, quantity, cost and margin reflect matching products; tax, orders and payment methods remain transaction-level totals.")
 
-# Sales, quantity, cost and margin are all calculated from the combined daily
-# product files. Tax and order count come from the monthly transaction exports.
-gap_months = set(gaps.loc[gaps["Location"].isin(loc_sel), "Month"])
+# Daily product files are authoritative for Sales, Quantity, Cost and Margin.
 gsel = gaps[gaps["Location"].isin(loc_sel)]
 if month_sel != "All months":
     gsel = gsel[gsel["Month"] == month_sel]
@@ -441,41 +464,82 @@ if SHOW_DATA_WARNINGS and not gsel.empty and not prod_q:
     st.warning("Daily product files are missing for some transaction dates. Sales/Qty/Cost/Margin from the daily files may be incomplete. Missing: " + missing_text(gsel))
 
 cur, _ = kpis(month_sel)
-prev_month, prev = None, None
-if month_sel != "All months" and month_sel in months:
-    i = months.index(month_sel)
-    prev_month = months[i + 1] if i + 1 < len(months) else None
-    if prev_month:
-        prev, _ = kpis(prev_month)
 
-# Main KPI cards
-kpi_items = [
-    ("TOTAL SALES", f"₦{cur['Sales']:,.2f}", "Daily CSV · Value (including VAT)"),
-    ("TOTAL COST", f"₦{cur['Cost']:,.2f}", "Daily CSV · TotCost"),
-    ("TOTAL MARGIN", f"₦{cur['Margin']:,.2f}", "Daily CSV · Margin"),
-    ("TOTAL QUANTITY", f"{cur['Qty']:,.0f}", "Daily CSV · Qty sold"),
+# Compare a selected month with the immediately preceding calendar month.
+# In All months view, show the latest available month-on-month movement while
+# keeping the headline values as the selected all-period totals.
+if month_sel == "All months":
+    latest_period = max(months) if months else None
+    comparison_period = (str(pd.Period(latest_period, freq="M") - 1)
+                         if latest_period else None)
+    comparison_caption = "latest month vs prior month"
+    comparison_current, comparison_previous = latest_period, comparison_period
+else:
+    comparison_current = month_sel
+    comparison_previous = str(pd.Period(month_sel, freq="M") - 1)
+    comparison_caption = "vs previous month"
+
+prev = kpis(comparison_previous)[0] if comparison_previous in months else None
+mom_cur = kpis(comparison_current)[0] if comparison_current in months else cur
+
+def pct_change(now, before):
+    if before is None or pd.isna(before):
+        return None
+    if before == 0:
+        return 0.0 if now == 0 else None
+    return (now - before) / abs(before) * 100
+
+def change_for(key):
+    if prev is None:
+        return None
+    return pct_change(mom_cur[key], prev[key])
+
+# Main KPI cards — all use the same card design and month-on-month percentage.
+main_kpis = [
+    ("TOTAL SALES", f"₦{cur['Sales']:,.2f}", "Daily CSV · Value (including VAT)", "Sales"),
+    ("TOTAL COST", f"₦{cur['Cost']:,.2f}", "Daily CSV · TotCost", "Cost"),
+    ("TOTAL MARGIN", f"₦{cur['Margin']:,.2f}", "Daily CSV · Margin", "Margin"),
+    ("TOTAL QUANTITY", f"{cur['Qty']:,.0f}", "Daily CSV · Qty sold", "Qty"),
 ]
 cols = st.columns(4, gap="medium")
-for col, (label, value, note) in zip(cols, kpi_items):
+for col, (label, value, note, key) in zip(cols, main_kpis):
     with col:
-        st.markdown(f'<div class="pesco-kpi"><div class="k-label">{label}</div><div class="k-value">{value}</div><div class="k-note">{note}</div></div>', unsafe_allow_html=True)
+        render_kpi(label, value, note, change_for(key), comparison_caption)
 
-secondary = st.columns(4, gap="medium")
-secondary[0].metric("Margin %", f"{cur['MarginPct']:.2f}%")
-if cur["Orders"] is not None:
-    secondary[1].metric("Orders", f"{cur['Orders']:,.0f}")
-if cur["Tax"] is not None:
-    secondary[2].metric("Total Tax", f"₦{cur['Tax']:,.2f}")
-if cur["Orders"]:
-    secondary[3].metric("Sales per Order", f"₦{cur['Sales'] / cur['Orders']:,.2f}")
+# Secondary metrics are also KPI cards, not Streamlit's default metric widgets.
+secondary_items = [
+    ("MARGIN RATE", f"{cur['MarginPct']:.2f}%", "Margin ÷ Sales", "MarginPct"),
+    ("TOTAL ORDERS", f"{cur['Orders']:,.0f}" if cur["Orders"] is not None else "N/A",
+     "Unique transaction IDs", "Orders"),
+    ("TOTAL TAX", f"₦{cur['Tax']:,.2f}" if cur["Tax"] is not None else "N/A",
+     "Monthly transaction export", "Tax"),
+    ("SALES PER ORDER", f"₦{cur['Sales'] / cur['Orders']:,.2f}" if cur["Orders"] else "N/A",
+     "Sales ÷ Orders", "SalesPerOrder"),
+]
+def value_for_metric(k, d):
+    if k == "SalesPerOrder":
+        return d["Sales"] / d["Orders"] if d.get("Orders") else 0
+    return d.get(k)
 
+secondary_cols = st.columns(4, gap="medium")
+for col, (label, value, note, key) in zip(secondary_cols, secondary_items):
+    delta = None
+    if prev is not None:
+        delta = pct_change(value_for_metric(key, mom_cur), value_for_metric(key, prev))
+    with col:
+        render_kpi(label, value, note, delta, comparison_caption)
+
+st.caption("Percentage change compares the current month with the immediately preceding calendar month. In All months view, the percentage reflects the latest available month versus the prior month; headline values remain all-period totals.")
 
 if t is not None and not t.empty:
     pay = t.groupby("paymentMethod")["Sales"].sum().sort_values(ascending=False)
     st.markdown("**Sales by payment method**")
     pc = st.columns(max(len(pay), 1))
     for col, (m_, v) in zip(pc, pay.items()):
-        col.metric(m_, f"{v:,.0f}", f"{pct(v, pay.sum()):.1f}% of sales", delta_color="off")
+        with col:
+            render_kpi(str(m_).upper(), f"₦{v:,.2f}",
+                       f"{pct(v, pay.sum()):.1f}% share of transaction-file sales",
+                       None, "")
 
 tab_names = ["📈 Daily trend", "🧺 Product trend", "📍 Locations", "💳 Payment methods", "📦 Products", "🗓️ Month comparison"]
 if stock is not None:
@@ -502,8 +566,9 @@ with tabs["📈 Daily trend"]:
         cols = st.columns(min(len(wide.columns), 4))
         for i, loc in enumerate(wide.columns):
             with cols[i % len(cols)]:
-                st.metric(f"{loc} total sales", f"{wide[loc].sum():,.0f}", f"Avg {wide[loc].mean():,.0f}/day", delta_color="off")
-                st.caption(f"Best day: {wide[loc].idxmax():%d %b} ({wide[loc].max():,.0f})")
+                render_kpi(f"{loc.upper()} SALES", f"₦{wide[loc].sum():,.2f}",
+                           f"Daily average: ₦{wide[loc].mean():,.2f} · Best day: {wide[loc].idxmax():%d %b} (₦{wide[loc].max():,.2f})",
+                           None, "")
         tbl = wide.copy()
         tbl["All Locations"] = tbl.sum(axis=1)
         tbl.index = tbl.index.strftime("%d-%b-%Y")
@@ -674,9 +739,14 @@ if stock is not None:
             st_f = st_f[st_f["Product Name"].str.contains(prod_q, case=False, na=False)]
         st.caption("Stock figures come from the latest stock report file for each location.")
         c = st.columns(3)
-        c[0].metric("Stock at cost", f"{st_f['TotalCost'].sum():,.0f}")
-        c[1].metric("Stock at sale value", f"{st_f['TotalValue'].sum():,.0f}")
-        c[2].metric("Products with zero/negative stock", f"{(st_f['CurrentStock'] <= 0).sum():,}")
+        stock_cards = [
+            ("STOCK AT COST", f"₦{st_f['TotalCost'].sum():,.2f}", "Current inventory cost"),
+            ("STOCK AT SALE VALUE", f"₦{st_f['TotalValue'].sum():,.2f}", "Potential inventory sales value"),
+            ("ZERO / NEGATIVE STOCK", f"{(st_f['CurrentStock'] <= 0).sum():,}", "Products requiring replenishment"),
+        ]
+        for col, (label, value, note) in zip(c, stock_cards):
+            with col:
+                render_kpi(label, value, note, None, "")
         by_l = st_f.groupby("Location", as_index=False).agg(StockCost=("TotalCost", "sum"), StockValue=("TotalValue", "sum"))
         st.plotly_chart(px.bar(by_l, x="Location", y=["StockCost", "StockValue"], barmode="group"), width="stretch")
         st.markdown("**Top 30 products by stock value**")
