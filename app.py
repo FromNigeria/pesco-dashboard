@@ -402,14 +402,14 @@ def metric(col, label, key, help_=None):
 
 
 r1 = st.columns(4)
-metric(r2[0], "Quantity Sold", "Qty")
-metric(r2[1], "Orders", "Orders")
-metric(r1[3], "Total Cost", "Cost", "From the daily product files.")
 metric(r1[0], "Total Sales", "Sales")
-metric(r2[2], "Tax", "Tax")
 metric(r1[1], "Total Margin", "Margin", "From the daily product files (Value excl. VAT minus cost).")
 r1[2].metric("Margin %", f"{cur['MarginPct']:.1f}%")
+metric(r1[3], "Total Cost", "Cost", "From the daily product files.")
 r2 = st.columns(4)
+metric(r2[0], "Quantity Sold", "Qty")
+metric(r2[1], "Orders", "Orders")
+metric(r2[2], "Tax", "Tax")
 if cur["Orders"]:
     r2[3].metric("Sales per Order", f"{cur['Sales'] / cur['Orders']:,.0f}")
 
