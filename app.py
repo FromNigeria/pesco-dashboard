@@ -20,6 +20,7 @@ DATA_DIR = ROOT / "data"
 LOCATION_FIX = {"alakia": "Alakia", "elebu": "Elebu", "olodo": "Olodo", "oldo": "Olodo"}
 LOCATION_COLORS = {"Alakia": "#1f77b4", "Elebu": "#e8590c", "Olodo": "#2ca02c"}
 SKIP_WORDS = ("Combined", "Performance", "Report", "Summary", "week")
+SHOW_DATA_WARNINGS = False   # True = show the "product files are missing" banner and the sidebar Data check
 
 st.set_page_config(page_title="PESCO MART Analytics", page_icon="🛒", layout="wide")
 
@@ -326,21 +327,22 @@ if not loc_sel:
     st.warning("Select at least one location.")
     st.stop()
 
-with st.sidebar.expander("📋 Data check", expanded=not gaps.empty):
-    if tx is None:
-        st.warning("No monthly transaction files found (Monthly folder). Sales come from the product files only.")
-    if not gaps.empty:
-        st.warning(f"{len(gaps)} location-days have sales in the monthly files but NO product file. "
-                   "Cost, Margin and product tables are understated for those days.")
-        for mth, g in gaps.groupby("Month"):
-            st.markdown(f"*{mth}* - {missing_text(g)}")
-    elif tx is not None:
-        st.success("Every day with sales has a product file.")
-    if skipped_files:
-        st.caption("Empty/unreadable files skipped: " + ", ".join(skipped_files))
-    if coverage is not None:
-        st.caption("Product-file coverage of sales (%):")
-        st.dataframe(coverage, width="stretch")
+if SHOW_DATA_WARNINGS:
+    with st.sidebar.expander("📋 Data check", expanded=not gaps.empty):
+        if tx is None:
+            st.warning("No monthly transaction files found (Monthly folder). Sales come from the product files only.")
+        if not gaps.empty:
+            st.warning(f"{len(gaps)} location-days have sales in the monthly files but NO product file. "
+                       "Cost, Margin and product tables are understated for those days.")
+            for mth, g in gaps.groupby("Month"):
+                st.markdown(f"*{mth}* - {missing_text(g)}")
+        elif tx is not None:
+            st.success("Every day with sales has a product file.")
+        if skipped_files:
+            st.caption("Empty/unreadable files skipped: " + ", ".join(skipped_files))
+        if coverage is not None:
+            st.caption("Product-file coverage of sales (%):")
+            st.dataframe(coverage, width="stretch")
 
 s = flt(sales, month_sel, loc_sel, prod_q)       # product rows (filtered)
 t = flt(tx, month_sel, loc_sel)                   # transactions (month + location only)
@@ -384,7 +386,7 @@ gap_months = set(gaps.loc[gaps["Location"].isin(loc_sel), "Month"])
 gsel = gaps[gaps["Location"].isin(loc_sel)]
 if month_sel != "All months":
     gsel = gsel[gsel["Month"] == month_sel]
-if not gsel.empty and not prod_q:
+if SHOW_DATA_WARNINGS and not gsel.empty and not prod_q:
     st.warning("Product files are missing for some days, so **Cost, Margin and product tables are understated**. "
                "Sales, Qty, Orders, Tax and payment methods are complete (monthly files). Missing: " + missing_text(gsel))
 
