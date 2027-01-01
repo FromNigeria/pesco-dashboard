@@ -25,11 +25,11 @@ st.set_page_config(page_title="PESCO MART Analytics", page_icon="🛒", layout="
 
 st.markdown("""
 <style>
-.kpi{background:var(--secondary-background-color,#f5f7fa);border-radius:14px;padding:14px 18px 12px 18px;
+.kpi{background:var(--secondary-background-color,#f5f7fa);border-radius:14px;padding:14px 18px 19px 18px;
      margin-bottom:14px;border-left:7px solid var(--accent,#1f77b4);box-shadow:0 1px 4px rgba(0,0,0,.15)}
 .kpi-label{font-size:.74rem;letter-spacing:.08em;text-transform:uppercase;font-weight:700;opacity:.7}
 .kpi-value{font-size:clamp(1.35rem,2.1vw,2rem);font-weight:800;line-height:1.3;margin-top:3px;white-space:nowrap}
-.kpi-sub{font-size:.78rem;margin-top:3px;opacity:.85;min-height:1.2em}
+.kpi-sub{font-size:.78rem;margin-top:5px;opacity:.85;min-height:1.2em}
 .kpi-up{color:#1a9850;font-weight:700}.kpi-down{color:#d73027;font-weight:700}
 .kpi-bar{height:6px;border-radius:3px;background:rgba(128,128,128,.25);margin-top:9px}
 .kpi-bar>span{display:block;height:100%;border-radius:3px;background:var(--accent,#1f77b4)}
