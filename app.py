@@ -6,6 +6,7 @@ PESCO MART Sales Analytics - single-file Streamlit app.
 Folder: data/PESCO MART/PESCO MART Daily by Location/   (Excel files may sit in it or in its Monthly/ sub-folder)
 """
 import hashlib
+import re
 from io import BytesIO
 from pathlib import Path
 
@@ -140,7 +141,19 @@ def load_sales(signature: str):
 
 
 TAX_COLS = {"date": "date", "location": "location", "qty": "Qty", "itemssold": "Qty", "sales": "Sales",
-            "amount": "Sales", "paymentmethod": "paymentMethod", "tax": "tax"}
+            "amount": "Sales", "paymentmethod": "paymentMethod", "tax": "tax", "transactionid": "transactionId"}
+KNOWN_PAY = ["Cash", "Card", "Transfer", "Cash & Transfer", "Moniepoint"]
+PAY_CANON = {"cash": "Cash", "card": "Card", "transfer": "Transfer", "cashtransfer": "Cash & Transfer",
+             "moniepoint": "Moniepoint", "monipoint": "Moniepoint"}
+
+
+def canon_payment(v) -> str:
+    """Same category however it was typed: 'cash', 'CASH ', 'Cash and Transfer', 'MoniePoint' ..."""
+    if pd.isna(v) or str(v).strip().lower() in ("", "nan", "none"):
+        return "Unknown"
+    raw = str(v).strip()
+    key = re.sub(r"[^a-z]", "", re.sub(r"\band\b", " ", raw.lower()))
+    return PAY_CANON.get(key, re.sub(r"\s+", " ", raw).title())
 
 
 def _read_tax_file(f: Path):
@@ -160,58 +173,72 @@ def _read_tax_file(f: Path):
                 need = ["date", "location", "Qty", "Sales", "paymentMethod", "tax"]
                 for c in need:
                     if c not in t.columns:
-                        t[c] = 0 if c in ("Qty", "Sales", "tax") else "Unknown"
-                t = t[need].copy()
+                        t[c] = 0 if c in ("Qty", "Sales", "tax") else None
+                t = t[need + (["transactionId"] if "transactionId" in t.columns else [])].copy()
                 t["date"] = pd.to_datetime(t["date"], errors="coerce")
-                return t.dropna(subset=["date"]).reset_index(drop=True)
+                n_bad = int(t["date"].isna().sum())
+                return t.dropna(subset=["date"]).reset_index(drop=True), n_bad
     raise ValueError("no sheet with date/location/Sales columns")
-
-
-def _read_folder(folder: Path, diag: list):
-    picked = {}
-    for f in sorted(folder.glob("*_All_locations_by_Tax.*")):
-        if f.suffix.lower() in (".xlsx", ".csv") and (f.stem not in picked or f.suffix.lower() == ".xlsx"):
-            picked[f.stem] = f
-    out = []
-    for f in picked.values():
-        try:
-            t = _read_tax_file(f)
-            out.append(t)
-            diag.append({"File": f.name, "Rows": len(t), "From": t["date"].min().date(), "To": t["date"].max().date(),
-                         "Sales": to_num(t["Sales"]).sum(), "Read": "ok"})
-        except Exception as e:
-            diag.append({"File": f.name, "Rows": 0, "From": None, "To": None, "Sales": 0, "Read": f"FAILED: {e}"})
-    return pd.concat(out, ignore_index=True) if out else None
 
 
 @st.cache_data(ttl=600, show_spinner="Reading monthly Excel files (tax, payments)...")
 def load_tx(signature: str):
-    """Monthly Excel files -> one row per Date x Location x paymentMethod, plus a read log."""
-    diag = []
+    """
+    Monthly Excel files -> one row per Date x Location x paymentMethod, plus a read log and quality counts.
+    Files are looked for in the main folder AND in Monthly/. If the same month exists twice,
+    the more complete copy (latest date, then most rows) is used, so an old copy can never hide a newer one.
+    """
+    diag, quality = [], {"rows_without_date": 0, "blank_payment_rows": 0, "blank_payment_sales": 0.0, "other_methods": []}
     if DAILY_DIR is None:
-        return None, pd.DataFrame(diag)
-    monthly = _read_folder(DAILY_DIR / "Monthly", diag) if (DAILY_DIR / "Monthly").exists() else None
-    parent = _read_folder(DAILY_DIR, diag)
-    parts = []
-    if monthly is not None:
-        parts.append(monthly)
-        if parent is not None:  # files outside Monthly/ only for months that Monthly/ lacks
-            have = set(monthly["date"].dt.to_period("M"))
-            parts.append(parent[~parent["date"].dt.to_period("M").isin(have)])
-    elif parent is not None:
-        parts.append(parent)
+        return None, pd.DataFrame(diag), quality
+    cands = []
+    for folder in (DAILY_DIR / "Monthly", DAILY_DIR):
+        if not folder.exists():
+            continue
+        for f in sorted(folder.glob("*_All_locations_by_Tax.*")):
+            if f.suffix.lower() not in (".xlsx", ".csv"):
+                continue
+            where = "Monthly/" if folder.name == "Monthly" else "main folder"
+            try:
+                t, bad = _read_tax_file(f)
+                if t.empty:
+                    raise ValueError("no rows with a valid date")
+                month = t["date"].dt.to_period("M").mode().iloc[0]
+                cands.append({"f": f, "t": t, "bad": bad, "month": month, "where": where,
+                              "score": (t["date"].max(), len(t), f.suffix.lower() == ".xlsx")})
+            except Exception as e:
+                diag.append({"File": f.name, "Folder": where, "Month": "", "Rows": 0, "From": None, "To": None,
+                             "Sales": 0.0, "Used": f"FAILED: {e}"})
+    chosen = {}
+    for c in cands:
+        if c["month"] not in chosen or c["score"] > chosen[c["month"]]["score"]:
+            chosen[c["month"]] = c
+    for c in cands:
+        used = chosen[c["month"]] is c
+        diag.append({"File": c["f"].name, "Folder": c["where"], "Month": str(c["month"]), "Rows": len(c["t"]),
+                     "From": c["t"]["date"].min().date(), "To": c["t"]["date"].max().date(),
+                     "Sales": float(to_num(c["t"]["Sales"]).sum()),
+                     "Used": "yes" if used else "no (a more complete copy of this month is used)"})
     log = pd.DataFrame(diag)
-    if not parts:
-        return None, log
-    t = pd.concat(parts, ignore_index=True)
+    if not chosen:
+        return None, log, quality
+    t = pd.concat([c["t"] for c in chosen.values()], ignore_index=True)
+    quality["rows_without_date"] = int(sum(c["bad"] for c in chosen.values()))
+    if "transactionId" in t.columns:  # a transaction that sits in two files (e.g. 31 Dec / 1 Jan) is counted once
+        has = t["transactionId"].notna()
+        t = pd.concat([t[~has], t[has].drop_duplicates(subset=["transactionId", "location"])], ignore_index=True)
     t["Date"] = t["date"].dt.normalize()
     t["Location"] = t["location"].map(clean_location)
-    t["paymentMethod"] = t["paymentMethod"].fillna("Unknown").astype(str).str.strip().replace("", "Unknown")
     for c in ["Qty", "Sales", "tax"]:
         t[c] = to_num(t[c])
+    blank = t["paymentMethod"].map(canon_payment).eq("Unknown")
+    quality["blank_payment_rows"] = int(blank.sum())
+    quality["blank_payment_sales"] = float(t.loc[blank, "Sales"].sum())
+    t["paymentMethod"] = t["paymentMethod"].map(canon_payment)
+    quality["other_methods"] = sorted(set(t["paymentMethod"]) - set(KNOWN_PAY) - {"Unknown"})
     g = (t.groupby(["Date", "Location", "paymentMethod"], as_index=False)
          .agg(Orders=("Sales", "size"), Qty=("Qty", "sum"), Sales=("Sales", "sum"), Tax=("tax", "sum")))
-    return g, log
+    return g, log, quality
 
 
 @st.cache_data(ttl=600, show_spinner="Reading stock reports...")
@@ -246,7 +273,7 @@ def load_stock(signature: str):
 
 daily_sig, stock_sig = files_signature(DAILY_DIR), files_signature(STOCK_DIR)
 sales, skipped_files = load_sales(daily_sig)
-tx, tx_log = load_tx(daily_sig)
+tx, tx_log, tx_quality = load_tx(daily_sig)
 stock = load_stock(stock_sig)
 if sales is None:
     st.error("No daily product files found. Put them under data/PESCO MART/PESCO MART Daily by Location/<Location>/.")
@@ -393,6 +420,10 @@ with st.sidebar.expander("Data sources"):
     if tx_log is not None and len(tx_log):
         st.caption("Monthly Excel files read:")
         st.dataframe(tx_log, width="stretch", hide_index=True)
+        if tx_quality["rows_without_date"] or tx_quality["blank_payment_rows"] or tx_quality["other_methods"]:
+            st.caption(f"Excel rows without a valid date (not counted): {tx_quality['rows_without_date']:,} · "
+                       f"rows with no payment method (shown as Unknown): {tx_quality['blank_payment_rows']:,} · "
+                       f"other payment names: {', '.join(tx_quality['other_methods']) or 'none'}")
     if recon is not None:
         st.caption("Product-file Value vs monthly-file Sales (Difference should be 0):")
         st.dataframe(recon.style.format({"ProductFileSales": "{:,.0f}", "MonthlyFileSales": "{:,.0f}",
@@ -438,14 +469,27 @@ if tot_orders is not None:
     card(r2[2], "Total Tax", f"{tot_tax:,.2f}", delta_html(tot_tax, prev and prev["Tax"], pl) or "From monthly files", "#c0392b")
     card(r2[3], "Sales per Order", f"{pct(tot_sales, tot_orders) / 100:,.0f}", "Total Sales / Orders", "#6c757d")
 
+pay_total, pay_diff = None, None
 if t is not None and not t.empty:
     pay = t.groupby("paymentMethod").agg(Sales=("Sales", "sum"), Orders=("Orders", "sum")).sort_values("Sales", ascending=False)
+    pay_total = pay["Sales"].sum()
+    pay_diff = tot_sales - pay_total if not prod_q else None
+    has_diff = pay_diff is not None and abs(pay_diff) >= 1
     st.markdown('<div class="kpi-head">Sales by payment method</div>', unsafe_allow_html=True)
-    cols = st.columns(min(max(len(pay), 1), 5))
+    cols = st.columns(min(len(pay) + (1 if has_diff else 0), 6))
     for i, (m_, row) in enumerate(pay.iterrows()):
-        share = pct(row["Sales"], pay["Sales"].sum())
-        card(cols[i % len(cols)], m_, f"{row['Sales']:,.0f}", f"{share:.1f}% of sales · {row['Orders']:,.0f} orders",
+        share = pct(row["Sales"], pay_total)
+        card(cols[i % len(cols)], m_, f"{row['Sales']:,.0f}", f"{share:.1f}% of payments · {row['Orders']:,.0f} orders",
              PAY_COLORS[i % len(PAY_COLORS)], bar=share)
+    if has_diff:
+        card(cols[len(pay) % len(cols)], "Difference", f"{pay_diff:,.0f}",
+             "Total Sales minus payment methods", "#d73027")
+    if pay_diff is not None:
+        if has_diff:
+            st.caption(f"Payment methods add up to {pay_total:,.0f}, Total Sales is {tot_sales:,.0f} "
+                       f"(difference {pay_diff:,.0f}). Details in the Tax & payments tab.")
+        else:
+            st.caption(f"✅ Payment methods add up to Total Sales ({tot_sales:,.0f}).")
 
 tab_names = ["📈 Daily trend", "🧺 Product trend", "📍 Locations", "🧾 Tax & payments", "📦 Products", "🗓️ Month comparison"]
 if stock is not None:
@@ -545,6 +589,39 @@ with tabs["🧾 Tax & payments"]:
         st.dataframe(fmt_table(with_total(tm, "Month")), width="stretch", hide_index=True)
 
         st.subheader(f"Payment methods ({month_sel})")
+        if t is not None and not t.empty and not prod_q:
+            st.markdown("**Validation: payment methods vs Total Sales**")
+            v1, v2, v3 = st.columns(3)
+            card(v1, "Total Sales (daily product files)", f"{tot_sales:,.0f}", "Value column", "#1f77b4")
+            card(v2, "Sum of payment methods (Excel)", f"{t['Sales'].sum():,.0f}", "Sales column", "#2a9d8f")
+            dv = tot_sales - t["Sales"].sum()
+            dv = 0.0 if abs(dv) < 0.5 else dv  # avoid "-0" from rounding noise
+            card(v3, "Difference", f"{dv:,.0f}", "✅ matches" if abs(dv) < 1 else "⚠️ does not match",
+                 "#2ca02c" if abs(dv) < 1 else "#d73027")
+            vl = (s.groupby("Location")["TotalSales"].sum().rename("Product files (Value)").to_frame()
+                  .join(t.groupby("Location")["Sales"].sum().rename("Payment methods (Excel)"), how="outer").fillna(0))
+            vl["Difference"] = vl["Product files (Value)"] - vl["Payment methods (Excel)"]
+            st.dataframe(fmt_table(with_total(vl.reset_index(), "Location")), width="stretch", hide_index=True)
+            vd = (s.groupby("Date")["TotalSales"].sum().rename("Product files (Value)").to_frame()
+                  .join(t.groupby("Date")["Sales"].sum().rename("Payment methods (Excel)"), how="outer").fillna(0))
+            vd["Difference"] = vd["Product files (Value)"] - vd["Payment methods (Excel)"]
+            vd = vd[vd["Difference"].abs() >= 1].reset_index()
+            if vd.empty:
+                st.caption("Every day matches.")
+            else:
+                vd["Date"] = vd["Date"].dt.strftime("%d-%b-%Y")
+                st.caption(f"{len(vd)} day(s) where the two sources differ:")
+                st.dataframe(fmt_table(vd), width="stretch", hide_index=True)
+            notes = []
+            if tx_quality["blank_payment_rows"]:
+                notes.append(f"{tx_quality['blank_payment_rows']:,} Excel rows have no payment method (shown as 'Unknown', "
+                             f"{tx_quality['blank_payment_sales']:,.0f} in sales).")
+            if tx_quality["rows_without_date"]:
+                notes.append(f"{tx_quality['rows_without_date']:,} Excel rows have no valid date and are not counted.")
+            if tx_quality["other_methods"]:
+                notes.append("Unrecognised payment names kept as separate categories: " + ", ".join(tx_quality["other_methods"]) + ".")
+            for n_ in notes:
+                st.caption("• " + n_)
         if t is None or t.empty:
             st.info("No transactions for these filters.")
         else:
