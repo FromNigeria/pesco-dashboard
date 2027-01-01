@@ -27,7 +27,7 @@ st.markdown("""
 <style>
 .kpi{background:var(--secondary-background-color,#f5f7fa);border-radius:14px;padding:14px 18px 19px 18px;
      margin-bottom:14px;border-left:7px solid var(--accent,#1f77b4);box-shadow:0 1px 4px rgba(0,0,0,.15)}
-.kpi-label{font-size:.94rem;letter-spacing:.08em;text-transform:uppercase;font-weight:700;opacity:.4}
+.kpi-label{font-size:.94rem;letter-spacing:.08em;text-transform:uppercase;font-weight:700;opacity:.4;color:#374151}
 .kpi-value{font-size:clamp(1.35rem,2.1vw,2rem);font-weight:800;line-height:1.3;margin-top:3px;white-space:nowrap}
 .kpi-sub{font-size:.98rem;margin-top:5px;opacity:.85;min-height:1.2em}
 .kpi-up{color:#1a9850;font-weight:900}.kpi-down{color:#d73027;font-weight:900}
