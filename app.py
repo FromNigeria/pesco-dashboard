@@ -571,7 +571,7 @@ with tabs["💳 Payment methods"]:
             k = st.columns(4)
             card(k[0], "Total Sales (all methods)", f"{p_sales:,.0f}", "Sum of the payment methods", "#1f77b4")
             card(k[1], "Orders", f"{p_orders:,.0f}", "Transactions", "#34495e")
-            card(k[2], "Total Tax", f"{p_tax:,.2f}", "From the Excel files", "#c0392b")
+            card(k[2], "Total Tax", f"{p_tax:,.0f}", "From the Excel files", "#c0392b")
             card(k[3], "Sales per Order", f"{(p_sales / p_orders if p_orders else 0):,.0f}", "Sales / Orders", "#6c757d")
 
             st.markdown('<div class="kpi-head">Sales by payment method</div>', unsafe_allow_html=True)
