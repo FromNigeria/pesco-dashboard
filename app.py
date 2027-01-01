@@ -1,12 +1,9 @@
 """
 PESCO MART Sales Analytics - single-file Streamlit app.
 
-TWO data sources, each used for what it is complete for:
-  * MONTHLY transaction files  (data/PESCO MART/PESCO MART Daily by Location/Monthly/<Mon>_<YYYY>_All_locations_by_Tax.xlsx)
-        -> Sales, Qty, Orders, Tax, payment methods (all locations in one file)
-  * DAILY product files        (.../PESCO MART Daily by Location/<Location>/<d-Mon-YYYY>.csv)
-        -> product names, Cost and Margin
-If a day's product file is missing, the app says so (Cost / Margin / product tables are then partial).
+  * Daily product files  (<Location>/<d-Mon-YYYY>.csv)  -> Total Sales (Value), Cost (TotCost), Margin, Qty, products
+  * Monthly Excel files  (<Mon>_<YYYY>_All_locations_by_Tax.xlsx) -> Tax, payment methods, orders
+Folder: data/PESCO MART/PESCO MART Daily by Location/   (Excel files may sit in it or in its Monthly/ sub-folder)
 """
 from io import BytesIO
 from pathlib import Path
@@ -19,10 +16,24 @@ ROOT = Path(__file__).parent
 DATA_DIR = ROOT / "data"
 LOCATION_FIX = {"alakia": "Alakia", "elebu": "Elebu", "olodo": "Olodo", "oldo": "Olodo"}
 LOCATION_COLORS = {"Alakia": "#1f77b4", "Elebu": "#e8590c", "Olodo": "#2ca02c"}
+PAY_COLORS = ["#2a9d8f", "#264653", "#e9c46a", "#f4a261", "#e76f51", "#8d6a9f", "#6c757d"]
 SKIP_WORDS = ("Combined", "Performance", "Report", "Summary", "week")
-SHOW_DATA_WARNINGS = False   # True = show the "product files are missing" banner and the sidebar Data check
 
 st.set_page_config(page_title="PESCO MART Analytics", page_icon="🛒", layout="wide")
+
+st.markdown("""
+<style>
+.kpi{background:var(--secondary-background-color,#f5f7fa);border-radius:14px;padding:14px 18px 12px 18px;
+     margin-bottom:14px;border-left:7px solid var(--accent,#1f77b4);box-shadow:0 1px 4px rgba(0,0,0,.15)}
+.kpi-label{font-size:.74rem;letter-spacing:.08em;text-transform:uppercase;font-weight:700;opacity:.7}
+.kpi-value{font-size:clamp(1.35rem,2.1vw,2rem);font-weight:800;line-height:1.3;margin-top:3px;white-space:nowrap}
+.kpi-sub{font-size:.78rem;margin-top:3px;opacity:.85;min-height:1.2em}
+.kpi-up{color:#1a9850;font-weight:700}.kpi-down{color:#d73027;font-weight:700}
+.kpi-bar{height:6px;border-radius:3px;background:rgba(128,128,128,.25);margin-top:9px}
+.kpi-bar>span{display:block;height:100%;border-radius:3px;background:var(--accent,#1f77b4)}
+.kpi-head{font-size:.85rem;font-weight:700;letter-spacing:.06em;text-transform:uppercase;opacity:.6;margin:6px 0 8px}
+</style>
+""", unsafe_allow_html=True)
 
 
 # ═════════════════════════ password (optional) ═════════════════════════
@@ -65,6 +76,12 @@ def find_dir(*candidates):
     return None
 
 
+def to_num(s: pd.Series) -> pd.Series:
+    if s.dtype == object:
+        s = s.astype(str).str.replace(",", "", regex=False).str.strip()
+    return pd.to_numeric(s, errors="coerce").fillna(0)
+
+
 DAILY_DIR = find_dir(DATA_DIR / "PESCO MART" / "PESCO MART Daily by Location",
                      DATA_DIR / "PESCO MART Daily by Location", ROOT / "PESCO MART Daily by Location")
 STOCK_DIR = find_dir(DATA_DIR / "Current stock", ROOT / "Current stock")
@@ -72,7 +89,7 @@ STOCK_DIR = find_dir(DATA_DIR / "Current stock", ROOT / "Current stock")
 
 @st.cache_data(show_spinner="Reading daily product files...")
 def load_sales():
-    """Product-level daily files (Cost, Margin, product names)."""
+    """Daily product files of every location folder, combined."""
     if DAILY_DIR is None:
         return None, []
     frames, skipped = [], []
@@ -93,6 +110,7 @@ def load_sales():
             except Exception:
                 skipped.append(f"{loc}/{f.name}")
                 continue
+            d = d.rename(columns=lambda c: str(c).strip())
             d = d.rename(columns={"Name": "Product Name", "TotCost": "TotalCost", "Value": "TotalSales"})
             d["Location"], d["Date"] = loc, date
             frames.append(d)
@@ -100,34 +118,43 @@ def load_sales():
         return None, skipped
     data = pd.concat(frames, ignore_index=True)
     mask = data.apply(lambda c: c.astype(str).str.contains("Total", case=False, na=False)).any(axis=1)
-    data = data[~mask].copy()
+    data = data[~mask].copy()  # drop footer rows such as "Total:"
     data["Product Name"] = clean_names(data["Product Name"])
     for c in ["Qty", "TotalSales", "TotalCost", "Margin"]:
-        data[c] = pd.to_numeric(data[c], errors="coerce").fillna(0)
+        data[c] = to_num(data[c])
     data = data[["Date", "Location", "Product Name", "Qty", "TotalSales", "TotalCost", "Margin"]]
     return data.sort_values(["Date", "Location", "Product Name"]).reset_index(drop=True), skipped
 
 
-def _read_tax_file(f: Path) -> pd.DataFrame:
+TAX_COLS = {"date": "date", "location": "location", "qty": "Qty", "itemssold": "Qty", "sales": "Sales",
+            "amount": "Sales", "paymentmethod": "paymentMethod", "tax": "tax"}
+
+
+def _read_tax_file(f: Path):
+    """Find the sheet + header row that holds the transaction columns (case/space tolerant)."""
     if f.suffix.lower() == ".csv":
-        t = pd.read_csv(f, encoding="utf-8-sig")
+        sheets = {"csv": pd.read_csv(f, header=None, encoding="utf-8-sig")}
     else:
-        try:
-            t = pd.read_excel(f, sheet_name="Transaction Report")
-        except ValueError:
-            t = pd.read_excel(f)
-    t = t.rename(columns={"amount": "Sales", "itemsSold": "Qty"})  # older CSV layout
-    need = ["date", "location", "Qty", "Sales", "paymentMethod", "tax"]
-    miss = [c for c in need if c not in t.columns]
-    if miss:
-        raise ValueError(f"{f.name}: missing columns {miss}")
-    t = t[need].copy()
-    t["date"] = pd.to_datetime(t["date"], errors="coerce")
-    return t.dropna(subset=["date"])
+        sheets = pd.read_excel(f, sheet_name=None, header=None)
+    for raw in sheets.values():
+        for i in range(min(10, len(raw))):
+            names = [str(v).strip().lower().replace(" ", "") for v in raw.iloc[i].tolist()]
+            if "date" in names and "location" in names and ("sales" in names or "amount" in names):
+                t = raw.iloc[i + 1:].copy()
+                t.columns = names
+                t = t.rename(columns=TAX_COLS)
+                t = t.loc[:, ~t.columns.duplicated()]
+                need = ["date", "location", "Qty", "Sales", "paymentMethod", "tax"]
+                for c in need:
+                    if c not in t.columns:
+                        t[c] = 0 if c in ("Qty", "Sales", "tax") else "Unknown"
+                t = t[need].copy()
+                t["date"] = pd.to_datetime(t["date"], errors="coerce")
+                return t.dropna(subset=["date"]).reset_index(drop=True)
+    raise ValueError("no sheet with date/location/Sales columns")
 
 
-def _read_folder(folder: Path):
-    """One file per month; Excel preferred over CSV."""
+def _read_folder(folder: Path, diag: list):
     picked = {}
     for f in sorted(folder.glob("*_All_locations_by_Tax.*")):
         if f.suffix.lower() in (".xlsx", ".csv") and (f.stem not in picked or f.suffix.lower() == ".xlsx"):
@@ -135,38 +162,43 @@ def _read_folder(folder: Path):
     out = []
     for f in picked.values():
         try:
-            out.append(_read_tax_file(f))
-        except Exception:
-            continue
+            t = _read_tax_file(f)
+            out.append(t)
+            diag.append({"File": f.name, "Rows": len(t), "From": t["date"].min().date(), "To": t["date"].max().date(),
+                         "Sales": to_num(t["Sales"]).sum(), "Read": "ok"})
+        except Exception as e:
+            diag.append({"File": f.name, "Rows": 0, "From": None, "To": None, "Sales": 0, "Read": f"FAILED: {e}"})
     return pd.concat(out, ignore_index=True) if out else None
 
 
-@st.cache_data(show_spinner="Reading monthly transaction files...")
+@st.cache_data(show_spinner="Reading monthly Excel files (tax, payments)...")
 def load_tx():
-    """Monthly transaction files -> one row per Date x Location x paymentMethod."""
+    """Monthly Excel files -> one row per Date x Location x paymentMethod, plus a read log."""
+    diag = []
     if DAILY_DIR is None:
-        return None
-    monthly = _read_folder(DAILY_DIR / "Monthly") if (DAILY_DIR / "Monthly").exists() else None
-    parent = _read_folder(DAILY_DIR)
+        return None, pd.DataFrame(diag)
+    monthly = _read_folder(DAILY_DIR / "Monthly", diag) if (DAILY_DIR / "Monthly").exists() else None
+    parent = _read_folder(DAILY_DIR, diag)
     parts = []
     if monthly is not None:
         parts.append(monthly)
-        if parent is not None:  # older files outside Monthly: only for months Monthly does not have
+        if parent is not None:  # files outside Monthly/ only for months that Monthly/ lacks
             have = set(monthly["date"].dt.to_period("M"))
             parts.append(parent[~parent["date"].dt.to_period("M").isin(have)])
     elif parent is not None:
         parts.append(parent)
+    log = pd.DataFrame(diag)
     if not parts:
-        return None
+        return None, log
     t = pd.concat(parts, ignore_index=True)
     t["Date"] = t["date"].dt.normalize()
     t["Location"] = t["location"].map(clean_location)
     t["paymentMethod"] = t["paymentMethod"].fillna("Unknown").astype(str).str.strip().replace("", "Unknown")
     for c in ["Qty", "Sales", "tax"]:
-        t[c] = pd.to_numeric(t[c], errors="coerce").fillna(0)
+        t[c] = to_num(t[c])
     g = (t.groupby(["Date", "Location", "paymentMethod"], as_index=False)
          .agg(Orders=("Sales", "size"), Qty=("Qty", "sum"), Sales=("Sales", "sum"), Tax=("tax", "sum")))
-    return g
+    return g, log
 
 
 @st.cache_data(show_spinner="Reading stock reports...")
@@ -194,21 +226,17 @@ def load_stock():
         keep = ["Location", "Product Name", "CurrentStock", "CostPrice", "SalePrice", "TotalCost", "TotalValue", "Margin"]
         s = s[[c for c in keep if c in s.columns]]
         for c in s.columns[2:]:
-            s[c] = pd.to_numeric(s[c], errors="coerce").fillna(0)
+            s[c] = to_num(s[c])
         out.append(s)
     return pd.concat(out, ignore_index=True) if out else None
 
 
 sales, skipped_files = load_sales()
-tx = load_tx()
+tx, tx_log = load_tx()
 stock = load_stock()
-if sales is None and tx is None:
-    st.error("No data found. Put your daily folders under data/PESCO MART/PESCO MART Daily by Location/ "
-             "(and the monthly files in its Monthly/ folder).")
-    st.stop()
 if sales is None:
-    sales = pd.DataFrame(columns=["Date", "Location", "Product Name", "Qty", "TotalSales", "TotalCost", "Margin"])
-    sales["Date"] = pd.to_datetime(sales["Date"])
+    st.error("No daily product files found. Put them under data/PESCO MART/PESCO MART Daily by Location/<Location>/.")
+    st.stop()
 sales["Month"] = sales["Date"].dt.to_period("M").astype(str)
 if tx is not None:
     tx["Month"] = tx["Date"].dt.to_period("M").astype(str)
@@ -238,13 +266,12 @@ def fmt_table(df: pd.DataFrame):
     return df.style.format(fmt, na_rep="-").apply(bold_last, axis=1)
 
 
-def with_total(df, label_col, pct_fix=None):
-    """Append a GRAND TOTAL row (last). pct_fix(row_dict) recomputes % columns."""
+def with_total(df, label_col, fix=None):
     num = df.select_dtypes("number")
     row = {c: (num[c].sum() if c in num.columns else "") for c in df.columns}
     row[label_col] = "GRAND TOTAL"
-    if pct_fix:
-        pct_fix(row)
+    if fix:
+        fix(row)
     return pd.concat([df, pd.DataFrame([row])[df.columns]], ignore_index=True)
 
 
@@ -293,27 +320,19 @@ def trend_chart(wide, title, colors=None, labels=True, height=560):
     return fig
 
 
-# ═════════════════════════ completeness check (product files vs transaction files) ═════════════════════════
-gaps = pd.DataFrame(columns=["Month", "Location", "Date"])
-coverage = None
-if tx is not None and not sales.empty:
-    tx_day = tx.groupby(["Date", "Location"], as_index=False)["Sales"].sum()
-    pr_day = sales.groupby(["Date", "Location"], as_index=False)["TotalSales"].sum()
-    cmp_ = tx_day.merge(pr_day, on=["Date", "Location"], how="outer").fillna(0)
-    cmp_["Month"] = cmp_["Date"].dt.to_period("M").astype(str)
-    gaps = cmp_[(cmp_["Sales"] > 0) & (cmp_["TotalSales"] == 0)].sort_values(["Month", "Location", "Date"])
-    cm = cmp_.groupby(["Month", "Location"])[["Sales", "TotalSales"]].sum()
-    cm["Coverage %"] = [pct(p, t_) for p, t_ in zip(cm["TotalSales"], cm["Sales"])]
-    coverage = cm["Coverage %"].unstack("Location").sort_index(ascending=False).round(1)
+def card(col, label, value, sub="", accent="#1f77b4", bar=None):
+    bar_html = f'<div class="kpi-bar"><span style="width:{min(max(bar, 0), 100):.1f}%"></span></div>' if bar is not None else ""
+    col.markdown(f'<div class="kpi" style="--accent:{accent}"><div class="kpi-label">{label}</div>'
+                 f'<div class="kpi-value">{value}</div><div class="kpi-sub">{sub}</div>{bar_html}</div>',
+                 unsafe_allow_html=True)
 
 
-def missing_text(g):
-    parts = []
-    for loc, gg in g.groupby("Location"):
-        days = [d.strftime("%d-%b") for d in gg["Date"]]
-        more = f" +{len(days) - 12} more" if len(days) > 12 else ""
-        parts.append(f"**{loc}**: {', '.join(days[:12])}{more}")
-    return " · ".join(parts)
+def delta_html(cur_v, prev_v, prev_label):
+    if prev_v in (None, 0) or cur_v is None:
+        return ""
+    ch = (cur_v - prev_v) / prev_v * 100
+    cls, arrow = ("kpi-up", "▲") if ch >= 0 else ("kpi-down", "▼")
+    return f'<span class="{cls}">{arrow} {abs(ch):.1f}%</span> vs {prev_label}'
 
 
 # ═════════════════════════ sidebar filters ═════════════════════════
@@ -327,102 +346,91 @@ if not loc_sel:
     st.warning("Select at least one location.")
     st.stop()
 
-if SHOW_DATA_WARNINGS:
-    with st.sidebar.expander("📋 Data check", expanded=not gaps.empty):
-        if tx is None:
-            st.warning("No monthly transaction files found (Monthly folder). Sales come from the product files only.")
-        if not gaps.empty:
-            st.warning(f"{len(gaps)} location-days have sales in the monthly files but NO product file. "
-                       "Cost, Margin and product tables are understated for those days.")
-            for mth, g in gaps.groupby("Month"):
-                st.markdown(f"*{mth}* - {missing_text(g)}")
-        elif tx is not None:
-            st.success("Every day with sales has a product file.")
-        if skipped_files:
-            st.caption("Empty/unreadable files skipped: " + ", ".join(skipped_files))
-        if coverage is not None:
-            st.caption("Product-file coverage of sales (%):")
-            st.dataframe(coverage, width="stretch")
-
-s = flt(sales, month_sel, loc_sel, prod_q)       # product rows (filtered)
-t = flt(tx, month_sel, loc_sel)                   # transactions (month + location only)
-use_tx = t is not None and not prod_q             # product filter => Sales/Qty must come from product files
-if s.empty and (t is None or t.empty):
+s = flt(sales, month_sel, loc_sel, prod_q)
+t = flt(tx, month_sel, loc_sel)
+dates = pd.concat([s["Date"], t["Date"]]) if t is not None else s["Date"]
+if dates.empty:
     st.warning("No data match these filters.")
     st.stop()
+dmin, dmax = dates.min().date(), dates.max().date()
+d_from, d_to = (st.sidebar.slider("Date range", min_value=dmin, max_value=dmax, value=(dmin, dmax),
+                                  format="DD-MMM-YYYY") if dmin < dmax else (dmin, dmax))
+s = s[(s["Date"] >= pd.Timestamp(d_from)) & (s["Date"] <= pd.Timestamp(d_to))]
+if t is not None:
+    t = t[(t["Date"] >= pd.Timestamp(d_from)) & (t["Date"] <= pd.Timestamp(d_to))]
+full_range = (d_from, d_to) == (dmin, dmax)
+
+# reconciliation: product-file Value vs monthly-file Sales (shown only inside the collapsed "Data sources" box)
+recon = None
+if tx is not None:
+    a = sales.groupby(["Month", "Location"]).agg(Days=("Date", "nunique"), ProductFileSales=("TotalSales", "sum"))
+    b = tx.groupby(["Month", "Location"]).agg(MonthlyFileSales=("Sales", "sum"))
+    recon = a.join(b, how="outer").fillna(0)
+    recon["Difference"] = recon["MonthlyFileSales"] - recon["ProductFileSales"]
+    recon = recon.reset_index().sort_values(["Month", "Location"], ascending=[False, True])
+with st.sidebar.expander("Data sources"):
+    st.caption(f"Product files: {sales['Date'].nunique()} days, {len(sales):,} rows "
+               f"({sales['Date'].min():%d %b %Y} to {sales['Date'].max():%d %b %Y})")
+    if skipped_files:
+        st.caption("Unreadable files skipped: " + ", ".join(skipped_files))
+    if tx_log is not None and len(tx_log):
+        st.caption("Monthly Excel files read:")
+        st.dataframe(tx_log, width="stretch", hide_index=True)
+    if recon is not None:
+        st.caption("Product-file Value vs monthly-file Sales (Difference should be 0):")
+        st.dataframe(recon.style.format({"ProductFileSales": "{:,.0f}", "MonthlyFileSales": "{:,.0f}",
+                                         "Difference": "{:,.0f}"}), width="stretch", hide_index=True)
 
 
+# ═════════════════════════ headline KPI cards ═════════════════════════
 def kpis(month):
     sp = flt(sales, month, loc_sel, prod_q)
     tt = flt(tx, month, loc_sel)
-    use = tt is not None and not prod_q
-    d = {
-        "Sales": tt["Sales"].sum() if use else sp["TotalSales"].sum(),
-        "Qty": tt["Qty"].sum() if use else sp["Qty"].sum(),
-        "Cost": sp["TotalCost"].sum(), "Margin": sp["Margin"].sum(),
-        "MarginPct": pct(sp["Margin"].sum(), sp["TotalSales"].sum()),
-        "Orders": tt["Orders"].sum() if tt is not None else None,
-        "Tax": tt["Tax"].sum() if tt is not None else None,
-    }
-    return d, tt
+    return {"Sales": sp["TotalSales"].sum(), "Cost": sp["TotalCost"].sum(), "Margin": sp["Margin"].sum(),
+            "Qty": sp["Qty"].sum(), "Tax": tt["Tax"].sum() if tt is not None else None,
+            "Orders": tt["Orders"].sum() if tt is not None else None}
 
 
-cur, _ = kpis(month_sel)
+tot_sales, tot_cost, tot_margin, tot_qty = (s["TotalSales"].sum(), s["TotalCost"].sum(), s["Margin"].sum(), s["Qty"].sum())
+tot_tax = t["Tax"].sum() if t is not None else None
+tot_orders = t["Orders"].sum() if t is not None else None
+
 prev_month, prev = None, None
-if month_sel != "All months" and month_sel in months:
+if month_sel != "All months" and full_range and month_sel in months:
     i = months.index(month_sel)
     prev_month = months[i + 1] if i + 1 < len(months) else None
     if prev_month:
-        prev, _ = kpis(prev_month)
+        prev = kpis(prev_month)
+pl = prev_month or ""
 
 st.title("PESCO MART Sales Analytics")
-rng_src = t["Date"] if t is not None and not t.empty else s["Date"]
-st.caption(f"{month_sel} · {', '.join(loc_sel)} · {rng_src.min():%d %b %Y} to {rng_src.max():%d %b %Y}")
+st.caption(f"{month_sel} · {', '.join(loc_sel)} · {d_from:%d %b %Y} to {d_to:%d %b %Y}")
 if prod_q:
-    st.caption("Product filter is on: Sales and Qty come from the product files. "
-               "Orders, tax and payment methods are not product-specific and ignore this filter.")
+    st.caption("Product filter is on. Tax, orders and payment methods are not product-specific and ignore it.")
 
-gap_months = set(gaps.loc[gaps["Location"].isin(loc_sel), "Month"])
-gsel = gaps[gaps["Location"].isin(loc_sel)]
-if month_sel != "All months":
-    gsel = gsel[gsel["Month"] == month_sel]
-if SHOW_DATA_WARNINGS and not gsel.empty and not prod_q:
-    st.warning("Product files are missing for some days, so **Cost, Margin and product tables are understated**. "
-               "Sales, Qty, Orders, Tax and payment methods are complete (monthly files). Missing: " + missing_text(gsel))
-
-
-def metric(col, label, key, help_=None):
-    v = cur[key]
-    if v is None:
-        return
-    delta = None
-    # Cost/Margin come from product files: no month-on-month change if either month has missing product files
-    unreliable = key in ("Margin", "Cost") and ({month_sel, prev_month} & gap_months)
-    if prev and prev.get(key) and not unreliable:
-        delta = f"{(v - prev[key]) / prev[key] * 100:+.1f}% vs {prev_month}"
-    col.metric(label, f"{v:,.0f}", delta, help=help_)
-
-
+st.markdown('<div class="kpi-head">Sales performance</div>', unsafe_allow_html=True)
 r1 = st.columns(4)
-metric(r1[0], "Total Sales", "Sales")
-metric(r1[1], "Total Margin", "Margin", "From the daily product files (Value excl. VAT minus cost).")
-r1[2].metric("Margin %", f"{cur['MarginPct']:.1f}%")
-metric(r1[3], "Total Cost", "Cost", "From the daily product files.")
+card(r1[0], "Total Sales", f"{tot_sales:,.0f}", delta_html(tot_sales, prev and prev["Sales"], pl) or "Value incl. VAT", "#1f77b4")
+card(r1[1], "Total Cost", f"{tot_cost:,.2f}", delta_html(tot_cost, prev and prev["Cost"], pl) or "Cost of goods sold", "#e8590c")
+card(r1[2], "Total Margin", f"{tot_margin:,.2f}", delta_html(tot_margin, prev and prev["Margin"], pl) or "Profit margin", "#2ca02c")
+card(r1[3], "Margin %", f"{pct(tot_margin, tot_sales):.1f}%", "Margin / Total Sales", "#17a2b8", bar=pct(tot_margin, tot_sales))
 r2 = st.columns(4)
-metric(r2[0], "Quantity Sold", "Qty")
-metric(r2[1], "Orders", "Orders")
-metric(r2[2], "Tax", "Tax")
-if cur["Orders"]:
-    r2[3].metric("Sales per Order", f"{cur['Sales'] / cur['Orders']:,.0f}")
+card(r2[0], "Quantity Sold", f"{tot_qty:,.0f}", delta_html(tot_qty, prev and prev["Qty"], pl) or "Units sold", "#7b4fbf")
+if tot_orders is not None:
+    card(r2[1], "Orders", f"{tot_orders:,.0f}", delta_html(tot_orders, prev and prev["Orders"], pl) or "Transactions", "#34495e")
+    card(r2[2], "Total Tax", f"{tot_tax:,.2f}", delta_html(tot_tax, prev and prev["Tax"], pl) or "From monthly files", "#c0392b")
+    card(r2[3], "Sales per Order", f"{pct(tot_sales, tot_orders) / 100:,.0f}", "Total Sales / Orders", "#6c757d")
 
 if t is not None and not t.empty:
-    pay = t.groupby("paymentMethod")["Sales"].sum().sort_values(ascending=False)
-    st.markdown("**Sales by payment method**")
-    pc = st.columns(max(len(pay), 1))
-    for col, (m_, v) in zip(pc, pay.items()):
-        col.metric(m_, f"{v:,.0f}", f"{pct(v, pay.sum()):.1f}% of sales", delta_color="off")
+    pay = t.groupby("paymentMethod").agg(Sales=("Sales", "sum"), Orders=("Orders", "sum")).sort_values("Sales", ascending=False)
+    st.markdown('<div class="kpi-head">Sales by payment method</div>', unsafe_allow_html=True)
+    cols = st.columns(min(max(len(pay), 1), 5))
+    for i, (m_, row) in enumerate(pay.iterrows()):
+        share = pct(row["Sales"], pay["Sales"].sum())
+        card(cols[i % len(cols)], m_, f"{row['Sales']:,.0f}", f"{share:.1f}% of sales · {row['Orders']:,.0f} orders",
+             PAY_COLORS[i % len(PAY_COLORS)], bar=share)
 
-tab_names = ["📈 Daily trend", "🧺 Product trend", "📍 Locations", "💳 Payment methods", "📦 Products", "🗓️ Month comparison"]
+tab_names = ["📈 Daily trend", "🧺 Product trend", "📍 Locations", "🧾 Tax & payments", "📦 Products", "🗓️ Month comparison"]
 if stock is not None:
     tab_names.append("🏬 Stock")
 tab_names.append("⬇️ Export")
@@ -431,24 +439,19 @@ tabs = dict(zip(tab_names, st.tabs(tab_names)))
 # ═════════════════════════ Daily trend by location ═════════════════════════
 with tabs["📈 Daily trend"]:
     st.subheader("Daily sales by location")
-    base_df, val = (t, "Sales") if use_tx else (s, "TotalSales")
-    if base_df.empty:
+    if s.empty:
         st.info("No data for these filters.")
     else:
-        d_min, d_max = base_df["Date"].min().date(), base_df["Date"].max().date()
-        d_from, d_to = (st.slider("Which dates are you interested in?", min_value=d_min, max_value=d_max,
-                                  value=(d_min, d_max), format="DD-MMM-YYYY") if d_min < d_max else (d_min, d_max))
         show_labels = st.checkbox("Show data labels", value=True, key="lbl_loc")
-        sv = base_df[(base_df["Date"] >= pd.Timestamp(d_from)) & (base_df["Date"] <= pd.Timestamp(d_to))]
-        wide = daily_wide(sv, "Location", pd.date_range(d_from, d_to), val)
+        wide = daily_wide(s, "Location", pd.date_range(d_from, d_to), "TotalSales")
         wide = wide.reindex(columns=[l for l in all_locs if l in loc_sel], fill_value=0)
         st.plotly_chart(trend_chart(wide, f"Daily Total Sales by Location ({d_from:%d %b} to {d_to:%d %b %Y})",
                                     LOCATION_COLORS, show_labels), width="stretch")
         cols = st.columns(min(len(wide.columns), 4))
         for i, loc in enumerate(wide.columns):
-            with cols[i % len(cols)]:
-                st.metric(f"{loc} total sales", f"{wide[loc].sum():,.0f}", f"Avg {wide[loc].mean():,.0f}/day", delta_color="off")
-                st.caption(f"Best day: {wide[loc].idxmax():%d %b} ({wide[loc].max():,.0f})")
+            card(cols[i % len(cols)], f"{loc} total sales", f"{wide[loc].sum():,.0f}",
+                 f"Avg {wide[loc].mean():,.0f}/day · best {wide[loc].idxmax():%d %b}",
+                 LOCATION_COLORS.get(loc, "#6c757d"))
         tbl = wide.copy()
         tbl["All Locations"] = tbl.sum(axis=1)
         tbl.index = tbl.index.strftime("%d-%b-%Y")
@@ -468,7 +471,7 @@ with tabs["🧺 Product trend"]:
     else:
         n = st.slider("How many top products", 3, 15, 10)
         show_labels_p = st.checkbox("Show data labels", value=False, key="lbl_prod")
-        wide_p = daily_wide(s, "Product Name", pd.date_range(s["Date"].min(), s["Date"].max()), "TotalSales")
+        wide_p = daily_wide(s, "Product Name", pd.date_range(d_from, d_to), "TotalSales")
         top_cols = wide_p.sum().sort_values(ascending=False).head(n).index.tolist()
         st.plotly_chart(trend_chart(wide_p[top_cols], f"Daily Total Sales - Top {n} products", None, show_labels_p, 640),
                         width="stretch")
@@ -483,33 +486,21 @@ with tabs["🧺 Product trend"]:
         st.dataframe(fmt_table(tp), width="stretch", hide_index=True)
 
 # ═════════════════════════ Locations ═════════════════════════
-prod_loc = s.groupby("Location").agg(PSales=("TotalSales", "sum"), TotalCost=("TotalCost", "sum"),
-                                     TotalMargin=("Margin", "sum"), PQty=("Qty", "sum"))
-if use_tx:
-    tl = t.groupby("Location").agg(TotalOrders=("Orders", "sum"), TotalQty=("Qty", "sum"),
-                                   TotalSales=("Sales", "sum"), Total_tax=("Tax", "sum"))
-    loc_tbl = tl.join(prod_loc, how="outer").fillna(0)
-else:
-    loc_tbl = prod_loc.rename(columns={"PSales": "TotalSales", "PQty": "TotalQty"}).copy()
-    if t is not None:
-        loc_tbl = loc_tbl.join(t.groupby("Location").agg(TotalOrders=("Orders", "sum"), Total_tax=("Tax", "sum")), how="left").fillna(0)
-    loc_tbl["PSales"] = loc_tbl["TotalSales"]
-loc_tbl = loc_tbl.reset_index().rename(columns={"index": "Location"})
-loc_tbl["MarginPct"] = [pct(m, a) for m, a in zip(loc_tbl["TotalMargin"], loc_tbl["PSales"])]
-loc_tbl["ProductFileCoveragePct"] = [pct(p, a) for p, a in zip(loc_tbl["PSales"], loc_tbl["TotalSales"])]
+loc_tbl = s.groupby("Location").agg(TotalQty=("Qty", "sum"), TotalCost=("TotalCost", "sum"),
+                                    TotalSales=("TotalSales", "sum"), TotalMargin=("Margin", "sum"))
+if t is not None:
+    loc_tbl = loc_tbl.join(t.groupby("Location").agg(TotalOrders=("Orders", "sum"), Total_tax=("Tax", "sum")), how="left").fillna(0)
+loc_tbl = loc_tbl.reset_index().sort_values("TotalSales", ascending=False)
+loc_tbl["MarginPct"] = [pct(m, a) for m, a in zip(loc_tbl["TotalMargin"], loc_tbl["TotalSales"])]
 loc_tbl["SharePct"] = [pct(a, loc_tbl["TotalSales"].sum()) for a in loc_tbl["TotalSales"]]
-order_cols = [c for c in ["Location", "TotalOrders", "TotalQty", "TotalCost", "Total_tax", "TotalSales",
-                          "TotalMargin", "MarginPct", "SharePct", "ProductFileCoveragePct"] if c in loc_tbl.columns]
-loc_tbl = loc_tbl.sort_values("TotalSales", ascending=False)[order_cols + ["PSales"]]
 
 
-def _fix_loc(row):
-    row["MarginPct"] = pct(row["TotalMargin"], row["PSales"])
-    row["ProductFileCoveragePct"] = pct(row["PSales"], row["TotalSales"])
-    row["SharePct"] = 100.0
+def _fix_loc(r):
+    r["MarginPct"] = pct(r["TotalMargin"], r["TotalSales"])
+    r["SharePct"] = 100.0
 
 
-loc_tbl = with_total(loc_tbl, "Location", _fix_loc).drop(columns="PSales")
+loc_tbl = with_total(loc_tbl, "Location", _fix_loc)
 
 with tabs["📍 Locations"]:
     body = loc_tbl[loc_tbl["Location"] != "GRAND TOTAL"]
@@ -519,34 +510,53 @@ with tabs["📍 Locations"]:
     c2.plotly_chart(px.bar(body, x="Location", y="MarginPct", text_auto=".1f", title="Margin % by location",
                            color="Location", color_discrete_map=LOCATION_COLORS), width="stretch")
     st.dataframe(fmt_table(loc_tbl), width="stretch", hide_index=True)
-    st.caption("TotalSales / Qty / Orders / Tax come from the monthly files. Cost and Margin come from the daily product "
-               "files; ProductFileCoveragePct shows how much of the sales those product files cover (100% = complete).")
 
-# ═════════════════════════ Payment methods ═════════════════════════
-with tabs["💳 Payment methods"]:
-    if t is None or t.empty:
-        st.info("No monthly transaction files found.")
+# ═════════════════════════ Tax & payment methods ═════════════════════════
+with tabs["🧾 Tax & payments"]:
+    if tx is None:
+        st.info("No monthly Excel files were read (see 'Data sources' in the sidebar).")
     else:
-        pm = t.groupby("paymentMethod", as_index=False).agg(Orders=("Orders", "sum"), TotalSales=("Sales", "sum"))
-        pm = pm.sort_values("TotalSales", ascending=False)
-        pm["SharePct"] = [pct(a, pm["TotalSales"].sum()) for a in pm["TotalSales"]]
-        c1, c2 = st.columns(2)
-        c1.plotly_chart(px.pie(pm, names="paymentMethod", values="TotalSales", hole=0.45, title="Sales by payment method"),
-                        width="stretch")
-        by_loc = t.groupby(["Location", "paymentMethod"], as_index=False)["Sales"].sum()
-        c2.plotly_chart(px.bar(by_loc, x="Location", y="Sales", color="paymentMethod", title="Payment methods by location"),
-                        width="stretch")
-        dpm = t.groupby(["Date", "paymentMethod"], as_index=False)["Sales"].sum()
-        st.plotly_chart(px.bar(dpm, x="Date", y="Sales", color="paymentMethod", title="Daily sales by payment method"),
-                        width="stretch")
-        pl = t.pivot_table(index="Location", columns="paymentMethod", values="Sales", aggfunc="sum", fill_value=0)
-        pl["All methods"] = pl.sum(axis=1)
-        pl = pl.reset_index()
-        pl.columns.name = None
-        pay_tbl = with_total(pl, "Location")
-        st.dataframe(fmt_table(pay_tbl), width="stretch", hide_index=True)
-        st.dataframe(fmt_table(with_total(pm, "paymentMethod", lambda r: r.update(SharePct=100.0))),
-                     width="stretch", hide_index=True)
+        st.subheader("Total tax per month and location")
+        txl = flt(tx, "All months", loc_sel)
+        tm = txl.pivot_table(index="Month", columns="Location", values="Tax", aggfunc="sum", fill_value=0)
+        tm["All locations"] = tm.sum(axis=1)
+        tm = tm.sort_index(ascending=False).reset_index()
+        tm.columns.name = None
+        tm_long = txl.groupby(["Month", "Location"], as_index=False)["Tax"].sum()
+        st.plotly_chart(px.bar(tm_long, x="Month", y="Tax", color="Location", barmode="group",
+                               color_discrete_map=LOCATION_COLORS), width="stretch")
+        st.dataframe(fmt_table(with_total(tm, "Month")), width="stretch", hide_index=True)
+
+        st.subheader(f"Payment methods ({month_sel})")
+        if t is None or t.empty:
+            st.info("No transactions for these filters.")
+        else:
+            pm = t.groupby("paymentMethod", as_index=False).agg(Orders=("Orders", "sum"), TotalSales=("Sales", "sum"), Total_tax=("Tax", "sum"))
+            pm = pm.sort_values("TotalSales", ascending=False)
+            pm["SharePct"] = [pct(a, pm["TotalSales"].sum()) for a in pm["TotalSales"]]
+            c1, c2 = st.columns(2)
+            c1.plotly_chart(px.pie(pm, names="paymentMethod", values="TotalSales", hole=0.45, title="Sales by payment method"),
+                            width="stretch")
+            c2.plotly_chart(px.bar(t.groupby(["Location", "paymentMethod"], as_index=False)["Sales"].sum(),
+                                   x="Location", y="Sales", color="paymentMethod", title="Payment methods by location"),
+                            width="stretch")
+            st.plotly_chart(px.bar(t.groupby(["Date", "paymentMethod"], as_index=False)["Sales"].sum(),
+                                   x="Date", y="Sales", color="paymentMethod", title="Daily sales by payment method"),
+                            width="stretch")
+            st.markdown("**Sales by location and payment method**")
+            ps = t.pivot_table(index="Location", columns="paymentMethod", values="Sales", aggfunc="sum", fill_value=0)
+            ps["All methods"] = ps.sum(axis=1)
+            ps = ps.reset_index()
+            ps.columns.name = None
+            st.dataframe(fmt_table(with_total(ps, "Location")), width="stretch", hide_index=True)
+            st.markdown("**Tax by location and payment method**")
+            pt = t.pivot_table(index="Location", columns="paymentMethod", values="Tax", aggfunc="sum", fill_value=0)
+            pt["All methods"] = pt.sum(axis=1)
+            pt = pt.reset_index()
+            pt.columns.name = None
+            st.dataframe(fmt_table(with_total(pt, "Location")), width="stretch", hide_index=True)
+            st.dataframe(fmt_table(with_total(pm, "paymentMethod", lambda r: r.update(SharePct=100.0))),
+                         width="stretch", hide_index=True)
 
 # ═════════════════════════ Products ═════════════════════════
 prod_tbl = (s.groupby("Product Name").agg(TotalQty=("Qty", "sum"), TotalSales=("TotalSales", "sum"),
@@ -577,26 +587,22 @@ with tabs["📦 Products"]:
             r["MarginPct"] = pct(r["TotalMargin"], r["TotalSales"])
             r["SharePct"] = 100.0
 
-        gt_df = with_total(prod_tbl.sort_values(rank_by, ascending=False), "Product Name", _fix_p).tail(1)
-        st.markdown(f"**Top {nn} products** (GRAND TOTAL = all products in the selection, from the daily product files)")
+        gt_df = with_total(ranked, "Product Name", _fix_p).tail(1)
+        st.markdown(f"**Top {nn} products** (GRAND TOTAL = all products in the selection)")
         st.dataframe(fmt_table(pd.concat([top, gt_df[top.columns]], ignore_index=True)), width="stretch", hide_index=True)
         with st.expander(f"Bottom {nn} products"):
             st.dataframe(fmt_table(ranked.tail(nn).iloc[::-1]), width="stretch", hide_index=True)
 
 # ═════════════════════════ Month comparison ═════════════════════════
 with tabs["🗓️ Month comparison"]:
-    if tx is not None and not prod_q:
-        mon = flt(tx, "All months", loc_sel).groupby(["Month", "Location"], as_index=False).agg(
-            TotalSales=("Sales", "sum"), TotalQty=("Qty", "sum"), TotalOrders=("Orders", "sum"))
-        opts = ["TotalSales", "TotalQty", "TotalOrders"]
-    else:
-        base = flt(sales, "All months", loc_sel, prod_q)
-        mon = base.groupby(["Month", "Location"], as_index=False).agg(TotalSales=("TotalSales", "sum"),
-                                                                      TotalQty=("Qty", "sum"))
-        opts = ["TotalSales", "TotalQty"]
-    mg = flt(sales, "All months", loc_sel, prod_q).groupby(["Month", "Location"], as_index=False).agg(TotalMargin=("Margin", "sum"))
-    mon = mon.merge(mg, on=["Month", "Location"], how="left").fillna(0)
-    opts.append("TotalMargin")
+    base = flt(sales, "All months", loc_sel, prod_q)
+    mon = base.groupby(["Month", "Location"], as_index=False).agg(
+        TotalSales=("TotalSales", "sum"), TotalCost=("TotalCost", "sum"), TotalMargin=("Margin", "sum"), TotalQty=("Qty", "sum"))
+    opts = ["TotalSales", "TotalCost", "TotalMargin", "TotalQty"]
+    if tx is not None:
+        mt = flt(tx, "All months", loc_sel).groupby(["Month", "Location"], as_index=False).agg(Total_tax=("Tax", "sum"), TotalOrders=("Orders", "sum"))
+        mon = mon.merge(mt, on=["Month", "Location"], how="left").fillna(0)
+        opts += ["Total_tax", "TotalOrders"]
     if mon["Month"].nunique() < 2:
         st.info("Only one month of data so far.")
     pick = st.radio("Measure", opts, horizontal=True)
@@ -616,9 +622,9 @@ if stock is not None:
             st_f = st_f[st_f["Product Name"].str.contains(prod_q, case=False, na=False)]
         st.caption("Stock figures come from the latest stock report file for each location.")
         c = st.columns(3)
-        c[0].metric("Stock at cost", f"{st_f['TotalCost'].sum():,.0f}")
-        c[1].metric("Stock at sale value", f"{st_f['TotalValue'].sum():,.0f}")
-        c[2].metric("Products with zero/negative stock", f"{(st_f['CurrentStock'] <= 0).sum():,}")
+        card(c[0], "Stock at cost", f"{st_f['TotalCost'].sum():,.0f}", "", "#e8590c")
+        card(c[1], "Stock at sale value", f"{st_f['TotalValue'].sum():,.0f}", "", "#1f77b4")
+        card(c[2], "Zero / negative stock", f"{(st_f['CurrentStock'] <= 0).sum():,}", "products", "#c0392b")
         by_l = st_f.groupby("Location", as_index=False).agg(StockCost=("TotalCost", "sum"), StockValue=("TotalValue", "sum"))
         st.plotly_chart(px.bar(by_l, x="Location", y=["StockCost", "StockValue"], barmode="group"), width="stretch")
         st.markdown("**Top 30 products by stock value**")
@@ -631,7 +637,7 @@ with tabs["⬇️ Export"]:
     st.write("Downloads reflect the filters selected in the sidebar.")
     sheets = {"Locations": loc_tbl, "Products": prod_tbl.sort_values("total_Best_Performances", ascending=False)}
     if t is not None and not t.empty:
-        sheets["Payment methods"] = t.groupby(["Location", "paymentMethod"], as_index=False).agg(
+        sheets["Tax by payment method"] = t.groupby(["Month", "Location", "paymentMethod"], as_index=False).agg(
             Orders=("Orders", "sum"), Qty=("Qty", "sum"), Sales=("Sales", "sum"), Tax=("Tax", "sum"))
     st.download_button("Report tables (Excel)", to_excel(sheets), file_name="pesco_report.xlsx",
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
