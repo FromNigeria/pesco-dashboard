@@ -5,6 +5,7 @@ PESCO MART Sales Analytics - single-file Streamlit app.
   * Monthly Excel files  (<Mon>_<YYYY>_All_locations_by_Tax.xlsx) -> Tax, payment methods, orders
 Folder: data/PESCO MART/PESCO MART Daily by Location/   (Excel files may sit in it or in its Monthly/ sub-folder)
 """
+import hashlib
 from io import BytesIO
 from pathlib import Path
 
@@ -87,8 +88,20 @@ DAILY_DIR = find_dir(DATA_DIR / "PESCO MART" / "PESCO MART Daily by Location",
 STOCK_DIR = find_dir(DATA_DIR / "Current stock", ROOT / "Current stock")
 
 
-@st.cache_data(show_spinner="Reading daily product files...")
-def load_sales():
+def files_signature(folder) -> str:
+    """Changes whenever a data file is added, removed or edited -> the cached loaders re-read the files."""
+    if folder is None or not folder.exists():
+        return "none"
+    items = []
+    for f in folder.rglob("*"):
+        if f.is_file() and f.suffix.lower() in ("", ".csv", ".xlsx"):
+            stt = f.stat()
+            items.append((str(f.relative_to(folder)), stt.st_size, int(stt.st_mtime)))
+    return hashlib.md5(repr(sorted(items)).encode()).hexdigest()
+
+
+@st.cache_data(ttl=600, show_spinner="Reading daily product files...")
+def load_sales(signature: str):
     """Daily product files of every location folder, combined."""
     if DAILY_DIR is None:
         return None, []
@@ -171,8 +184,8 @@ def _read_folder(folder: Path, diag: list):
     return pd.concat(out, ignore_index=True) if out else None
 
 
-@st.cache_data(show_spinner="Reading monthly Excel files (tax, payments)...")
-def load_tx():
+@st.cache_data(ttl=600, show_spinner="Reading monthly Excel files (tax, payments)...")
+def load_tx(signature: str):
     """Monthly Excel files -> one row per Date x Location x paymentMethod, plus a read log."""
     diag = []
     if DAILY_DIR is None:
@@ -201,8 +214,8 @@ def load_tx():
     return g, log
 
 
-@st.cache_data(show_spinner="Reading stock reports...")
-def load_stock():
+@st.cache_data(ttl=600, show_spinner="Reading stock reports...")
+def load_stock(signature: str):
     if STOCK_DIR is None:
         return None
     out = []
@@ -231,9 +244,10 @@ def load_stock():
     return pd.concat(out, ignore_index=True) if out else None
 
 
-sales, skipped_files = load_sales()
-tx, tx_log = load_tx()
-stock = load_stock()
+daily_sig, stock_sig = files_signature(DAILY_DIR), files_signature(STOCK_DIR)
+sales, skipped_files = load_sales(daily_sig)
+tx, tx_log = load_tx(daily_sig)
+stock = load_stock(stock_sig)
 if sales is None:
     st.error("No daily product files found. Put them under data/PESCO MART/PESCO MART Daily by Location/<Location>/.")
     st.stop()
@@ -337,6 +351,9 @@ def delta_html(cur_v, prev_v, prev_label):
 
 # ═════════════════════════ sidebar filters ═════════════════════════
 st.sidebar.title("🛒 PESCO MART")
+if st.sidebar.button("🔄 Refresh data"):
+    st.cache_data.clear()
+    st.rerun()
 months = sorted(set(sales["Month"]) | (set(tx["Month"]) if tx is not None else set()), reverse=True)
 month_sel = st.sidebar.selectbox("Month", ["All months"] + months)
 all_locs = sorted(set(sales["Location"]) | (set(tx["Location"]) if tx is not None else set()))
