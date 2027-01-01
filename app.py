@@ -589,7 +589,7 @@ with tabs["💳 Payment methods"]:
                        & sales["Location"].isin(p_locs)]
             dv = pf["TotalSales"].sum() - p_sales
             dv = 0.0 if abs(dv) < 0.5 else dv
-            st.markdown('<div class="kpi-head">Check against the daily product files</div>', unsafe_allow_html=True)
+            st.markdown('<div class="kpi-head">..</div>', unsafe_allow_html=True)
             v = st.columns(3)
             card(v[0], "Product files (Value)", f"{pf['TotalSales'].sum():,.0f}", "Same period, same locations", "#1f77b4")
             card(v[1], "Payment methods (Excel)", f"{p_sales:,.0f}", "Sales column", "#2a9d8f")
