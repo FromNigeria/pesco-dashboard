@@ -453,8 +453,8 @@ st.caption(f"{month_sel} · {', '.join(loc_sel)} · {d_from:%d %b %Y} to {d_to:%
 st.markdown('<div class="kpi-head">Sales performance</div>', unsafe_allow_html=True)
 r1 = st.columns(4)
 card(r1[0], "Total Sales", f"{tot_sales:,.0f}", delta_html(tot_sales, prev and prev["Sales"], pl) or "Value incl. VAT", "#1f77b4")
-card(r1[1], "Total Cost", f"{tot_cost:,.0f}", delta_html(tot_cost, prev and prev["Cost"], pl) or "Cost of goods sold", "#e8590c")
-card(r1[2], "Total Margin", f"{tot_margin:,.0f}", delta_html(tot_margin, prev and prev["Margin"], pl) or "Profit margin", "#2ca02c")
+card(r1[1], "Total Cost", f"{tot_cost:,.2f}", delta_html(tot_cost, prev and prev["Cost"], pl) or "Cost of goods sold", "#e8590c")
+card(r1[2], "Total Margin", f"{tot_margin:,.2f}", delta_html(tot_margin, prev and prev["Margin"], pl) or "Profit margin", "#2ca02c")
 card(r1[3], "Margin %", f"{pct(tot_margin, tot_sales):.1f}%", "Margin / Total Sales", "#17a2b8", bar=pct(tot_margin, tot_sales))
 r2 = st.columns(4)
 day_sales = s.groupby("Date")["TotalSales"].sum()
@@ -571,7 +571,7 @@ with tabs["💳 Payment methods"]:
 
             st.markdown('<div class="kpi-head">Payment summary</div>', unsafe_allow_html=True)
             k = st.columns(4)
-            card(k[0], "Total Sales (all methods)", f"{p_sales:,.0f}", "", "#1f77b4")
+            card(k[0], "Total Sales (all methods)", f"{p_sales:,.0f}", "Sum of the payment methods", "#1f77b4")
             card(k[1], "Orders", f"{p_orders:,.0f}", "Transactions", "#34495e")
             card(k[2], "Total Tax", f"{p_tax:,.2f}", "From the Excel files", "#c0392b")
             card(k[3], "Sales per Order", f"{(p_sales / p_orders if p_orders else 0):,.0f}", "Sales / Orders", "#6c757d")
@@ -589,7 +589,7 @@ with tabs["💳 Payment methods"]:
                        & sales["Location"].isin(p_locs)]
             dv = pf["TotalSales"].sum() - p_sales
             dv = 0.0 if abs(dv) < 0.5 else dv
-            st.markdown('<div class="kpi-head">..</div>', unsafe_allow_html=True)
+            st.markdown('<div class="kpi-head">Check against the daily product files</div>', unsafe_allow_html=True)
             v = st.columns(3)
             card(v[0], "Product files (Value)", f"{pf['TotalSales'].sum():,.0f}", "Same period, same locations", "#1f77b4")
             card(v[1], "Payment methods (Excel)", f"{p_sales:,.0f}", "Sales column", "#2a9d8f")
