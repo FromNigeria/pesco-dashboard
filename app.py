@@ -18,7 +18,20 @@ ROOT = Path(__file__).parent
 DATA_DIR = ROOT / "data"
 LOCATION_FIX = {"alakia": "Alakia", "elebu": "Elebu", "olodo": "Olodo", "oldo": "Olodo"}
 LOCATION_COLORS = {"Alakia": "#1f77b4", "Elebu": "#e8590c", "Olodo": "#2ca02c"}
-PAY_COLORS = ["#2a9d8f", "#264653", "#e9c46a", "#f4a261", "#e76f51", "#8d6a9f", "#6c757d"]
+# one fixed colour per payment method (used for the cards, charts and table columns)
+PAY_MAP = {"Cash": "#2a9d8f", "Card": "#3b82f6", "Transfer": "#d4a017", "Cash & Transfer": "#f4722b",
+           "Moniepoint": "#8b5cf6", "Unknown": "#6c757d"}
+
+
+def pay_color(method: str) -> str:
+    return PAY_MAP.get(method, "#db2777")
+
+
+def light(hex_color: str, a: float = 0.16) -> str:
+    """Very light version of a colour (mixed with white) - safe background behind dark text."""
+    h = hex_color.lstrip("#")
+    r, g, b = (int(h[i:i + 2], 16) for i in (0, 2, 4))
+    return "#%02x%02x%02x" % tuple(round(c * a + 255 * (1 - a)) for c in (r, g, b))
 SKIP_WORDS = ("Combined", "Performance", "Report", "Summary", "week")
 
 st.set_page_config(page_title="PESCO MART Analytics", page_icon="🛒", layout="wide")
@@ -311,15 +324,24 @@ def short(x):
     return f"{x:.0f}"
 
 
-def fmt_table(df: pd.DataFrame):
+def fmt_table(df: pd.DataFrame, col_tints=None, row_tints=None, row_key=None):
+    """Commas, no decimals, GRAND TOTAL (last row) bold.
+    col_tints {column: colour}: light background for a whole column; row_tints {value: colour}: per row by column row_key."""
     df = df.reset_index(drop=True)
     fmt = {c: ("{:.1f}%" if str(c).endswith("Pct") else "{:,.0f}")
            for c in df.columns if pd.api.types.is_numeric_dtype(df[c])}
+    sty = df.style.format(fmt, na_rep="-")
+    for col, colour in (col_tints or {}).items():
+        if col in df.columns:
+            sty = sty.apply(lambda c, colour=colour: [f"background-color: {colour}; color: #111827"] * len(c), subset=[col])
+    if row_tints and row_key in df.columns:
+        sty = sty.apply(lambda r: [f"background-color: {row_tints[r[row_key]]}; color: #111827"
+                                   if r[row_key] in row_tints else ""] * len(r), axis=1)
 
     def bold_last(row):
-        return ["font-weight: bold; background-color: #f2f2f2" if row.name == df.index[-1] else ""] * len(row)
+        return ["font-weight: bold; background-color: #f2f2f2; color: #111827" if row.name == df.index[-1] else ""] * len(row)
 
-    return df.style.format(fmt, na_rep="-").apply(bold_last, axis=1)
+    return sty.apply(bold_last, axis=1)
 
 
 def with_total(df, label_col, fix=None):
@@ -376,9 +398,9 @@ def trend_chart(wide, title, colors=None, labels=True, height=560):
     return fig
 
 
-def card(col, label, value, sub="", accent="#1f77b4", bar=None):
+def card(col, label, value, sub="", accent="#1f77b4", bar=None, bg=None):
     bar_html = f'<div class="kpi-bar"><span style="width:{min(max(bar, 0), 100):.1f}%"></span></div>' if bar is not None else ""
-    col.markdown(f'<div class="kpi" style="--accent:{accent}"><div class="kpi-label">{label}</div>'
+    col.markdown(f'<div class="kpi" style="--accent:{accent};{f'background:{bg};' if bg else ''}"><div class="kpi-label">{label}</div>'
                  f'<div class="kpi-value">{value}</div><div class="kpi-sub">{sub}</div>{bar_html}</div>',
                  unsafe_allow_html=True)
 
@@ -595,7 +617,7 @@ with tabs["💳 Payment methods"]:
                 share = pct(row["Sales"], p_sales)
                 card(cols[i % len(cols)], m_, f"{row['Sales']:,.0f}",
                      f"{share:.1f}% · {row['Orders']:,.0f} orders · tax {row['Tax']:,.0f}",
-                     PAY_COLORS[i % len(PAY_COLORS)], bar=share)
+                     pay_color(m_), bar=share, bg=light(pay_color(m_), 0.18))
 
             # check against the daily product files for the same period and locations
             pf = sales[(sales["Date"] >= pd.Timestamp(p_from)) & (sales["Date"] <= pd.Timestamp(p_to))
@@ -634,12 +656,15 @@ with tabs["💳 Payment methods"]:
             st.markdown("---")
             c1, c2 = st.columns(2)
             c1.plotly_chart(px.pie(pay.reset_index(), names="paymentMethod", values="Sales", hole=0.45,
+                                   color="paymentMethod", color_discrete_map=PAY_MAP,
                                    title="Sales by payment method"), width="stretch")
             c2.plotly_chart(px.bar(ptx.groupby(["Location", "paymentMethod"], as_index=False)["Sales"].sum(),
-                                   x="Location", y="Sales", color="paymentMethod", title="Payment methods by location"),
+                                   x="Location", y="Sales", color="paymentMethod", color_discrete_map=PAY_MAP,
+                                   title="Payment methods by location"),
                             width="stretch")
             st.plotly_chart(px.bar(ptx.groupby(["Date", "paymentMethod"], as_index=False)["Sales"].sum(),
-                                   x="Date", y="Sales", color="paymentMethod", title="Daily sales by payment method"),
+                                   x="Date", y="Sales", color="paymentMethod", color_discrete_map=PAY_MAP,
+                                   title="Daily sales by payment method"),
                             width="stretch")
 
             st.markdown("**Sales by location and payment method**")
@@ -647,14 +672,16 @@ with tabs["💳 Payment methods"]:
             ps["All methods"] = ps.sum(axis=1)
             ps = ps.reset_index()
             ps.columns.name = None
-            st.dataframe(fmt_table(with_total(ps, "Location")), width="stretch", hide_index=True)
+            st.dataframe(fmt_table(with_total(ps, "Location"), col_tints={m: light(pay_color(m)) for m in ps.columns}),
+                         width="stretch", hide_index=True)
 
             st.markdown("**Tax by location and payment method**")
             pt = ptx.pivot_table(index="Location", columns="paymentMethod", values="Tax", aggfunc="sum", fill_value=0)
             pt["All methods"] = pt.sum(axis=1)
             pt = pt.reset_index()
             pt.columns.name = None
-            st.dataframe(fmt_table(with_total(pt, "Location")), width="stretch", hide_index=True)
+            st.dataframe(fmt_table(with_total(pt, "Location"), col_tints={m: light(pay_color(m)) for m in pt.columns}),
+                         width="stretch", hide_index=True)
 
             st.markdown("**Total tax per month and location**")
             tm = tx[tx["Location"].isin(p_locs)].pivot_table(index="Month", columns="Location", values="Tax",
@@ -666,6 +693,10 @@ with tabs["💳 Payment methods"]:
 
             pm = pay.reset_index().rename(columns={"Sales": "TotalSales", "Tax": "Total_tax"})
             pm["SharePct"] = [pct(a, p_sales) for a in pm["TotalSales"]]
+            st.markdown("**Summary by payment method**")
+            st.dataframe(fmt_table(with_total(pm, "paymentMethod", lambda r: r.update(SharePct=100.0)),
+                                   row_tints={m: light(pay_color(m)) for m in pm["paymentMethod"]}, row_key="paymentMethod"),
+                         width="stretch", hide_index=True)
             st.download_button("Download payment tables (Excel)",
                                to_excel({"By method": pm, "Sales by location": ps, "Tax by location": pt, "Tax by month": tm}),
                                file_name="pesco_payment_methods.xlsx",
