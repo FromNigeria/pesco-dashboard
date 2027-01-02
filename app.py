@@ -243,40 +243,53 @@ def load_tx(signature: str):
     return g, log, quality
 
 
+STOCK_NUM = ["CurrentStock", "CurrentVolume", "TotalStock", "CostPrice", "SalePrice", "TotalCost", "TotalValue", "Margin"]
+
+
 @st.cache_data(ttl=600, show_spinner="Reading stock reports...")
 def load_stock(signature: str):
+    """Newest readable stock report of each location folder (StockReport_YYYY_MM_DD_HHMM[.csv])."""
     if STOCK_DIR is None:
-        return None
-    out = []
+        return None, pd.DataFrame(columns=["Location", "ReportCost", "ReportValue"])
+    out, footers = [], []
     for folder in sorted(STOCK_DIR.iterdir()):
         if not folder.is_dir():
             continue
         files = sorted([f for f in folder.iterdir() if f.is_file() and f.suffix.lower() in ("", ".csv")],
                        key=lambda p: p.name)
-        s = None
+        st_df, used = None, None
         for f in reversed(files):
             try:
-                s = pd.read_csv(f, encoding="utf-8-sig").rename(columns={"Name": "Product Name"})
+                st_df, used = pd.read_csv(f, encoding="utf-8-sig"), f
                 break
             except Exception:
                 continue
-        if s is None:
+        if st_df is None:
             continue
-        s = s[~s["Product Name"].astype(str).str.contains("TOTAL:", case=False, na=False)].copy()
-        s["Location"] = clean_location(folder.name)
-        s["Product Name"] = clean_names(s["Product Name"])
-        keep = ["Location", "Product Name", "CurrentStock", "CostPrice", "SalePrice", "TotalCost", "TotalValue", "Margin"]
-        s = s[[c for c in keep if c in s.columns]]
-        for c in s.columns[2:]:
-            s[c] = to_num(s[c])
-        out.append(s)
-    return pd.concat(out, ignore_index=True) if out else None
+        st_df = st_df.rename(columns=lambda c: str(c).strip()).rename(columns={"Name": "Product Name"})
+        st_df = st_df[st_df["Product Name"].notna()]
+        is_total = st_df["Product Name"].astype(str).str.contains("TOTAL:", case=False, na=False)
+        if is_total.any():  # the report's own "Total:" row, kept only to cross-check our sums
+            ft = st_df[is_total].iloc[-1]
+            footers.append({"Location": clean_location(folder.name), "ReportCost": float(to_num(pd.Series([ft.get("TotalCost")])).iloc[0]),
+                            "ReportValue": float(to_num(pd.Series([ft.get("TotalValue")])).iloc[0])})
+        st_df = st_df[~is_total].copy()
+        st_df["Location"] = clean_location(folder.name)
+        st_df["Product Name"] = clean_names(st_df["Product Name"])
+        st_df["CategoryName"] = (st_df["CategoryName"].fillna("Uncategorised").astype(str).str.strip().str.title()
+                                 if "CategoryName" in st_df.columns else "Uncategorised")
+        for c in STOCK_NUM:
+            st_df[c] = to_num(st_df[c]) if c in st_df.columns else 0.0
+        m = re.search(r"(\d{4})_(\d{2})_(\d{2})", used.name)
+        st_df["ReportDate"] = pd.Timestamp(int(m[1]), int(m[2]), int(m[3])) if m else pd.NaT
+        out.append(st_df[["Location", "Product Name", "CategoryName"] + STOCK_NUM + ["ReportDate"]])
+    return (pd.concat(out, ignore_index=True) if out else None), pd.DataFrame(footers, columns=["Location", "ReportCost", "ReportValue"])
 
 
 daily_sig, stock_sig = files_signature(DAILY_DIR), files_signature(STOCK_DIR)
 sales, skipped_files = load_sales(daily_sig)
 tx, tx_log, tx_quality = load_tx(daily_sig)
-stock = load_stock(stock_sig)
+stock, stock_footer = load_stock(stock_sig)
 if sales is None:
     st.error("No daily product files found. Put them under data/PESCO MART/PESCO MART Daily by Location/<Location>/.")
     st.stop()
@@ -453,8 +466,8 @@ st.caption(f"{month_sel} · {', '.join(loc_sel)} · {d_from:%d %b %Y} to {d_to:%
 st.markdown('<div class="kpi-head">Sales performance</div>', unsafe_allow_html=True)
 r1 = st.columns(4)
 card(r1[0], "Total Sales", f"{tot_sales:,.0f}", delta_html(tot_sales, prev and prev["Sales"], pl) or "Value incl. VAT", "#1f77b4")
-card(r1[1], "Total Cost", f"{tot_cost:,.0f}", delta_html(tot_cost, prev and prev["Cost"], pl) or "Cost of goods sold", "#e8590c")
-card(r1[2], "Total Margin", f"{tot_margin:,.0f}", delta_html(tot_margin, prev and prev["Margin"], pl) or "Profit margin", "#2ca02c")
+card(r1[1], "Total Cost", f"{tot_cost:,.2f}", delta_html(tot_cost, prev and prev["Cost"], pl) or "Cost of goods sold", "#e8590c")
+card(r1[2], "Total Margin", f"{tot_margin:,.2f}", delta_html(tot_margin, prev and prev["Margin"], pl) or "Profit margin", "#2ca02c")
 card(r1[3], "Margin %", f"{pct(tot_margin, tot_sales):.1f}%", "Margin / Total Sales", "#17a2b8", bar=pct(tot_margin, tot_sales))
 r2 = st.columns(4)
 day_sales = s.groupby("Date")["TotalSales"].sum()
@@ -544,27 +557,27 @@ with tabs["📍 Locations"]:
 
 # ═════════════════════════ Payment methods (separate, own filters) ═════════════════════════
 with tabs["💳 Payment methods"]:
-    st.caption("This tab is separate: it reads the monthly Excel files only and has its own filters. "
-               "The sidebar filters do not apply here.")
+    st.caption("This tab reads the monthly Excel files only. It follows the sidebar Month and Date range; "
+               "the location filter below is separate (Excel location names).")
     if tx is None:
         st.info("No monthly Excel files were read (see 'Data sources' in the sidebar).")
     else:
         pmonths = sorted(tx["Month"].unique(), reverse=True)
         p_all_locs = sorted(tx["Location"].unique())
-        f1, f2 = st.columns([1, 3])
-        p_month = f1.selectbox("Payment month", ["All months"] + pmonths, index=1)  # latest month by default
-        p_locs = f2.multiselect("Payment locations (as written in the Excel files)", p_all_locs, default=p_all_locs)
+        p_locs = st.multiselect("Payment locations (as written in the Excel files)", p_all_locs, default=p_all_locs)
+        p_from, p_to = d_from, d_to                      # follows the sidebar Month and Date range
         ptx = tx[tx["Location"].isin(p_locs)]
-        if p_month != "All months":
-            ptx = ptx[ptx["Month"] == p_month]
+        ptx = ptx[(ptx["Date"] >= pd.Timestamp(p_from)) & (ptx["Date"] <= pd.Timestamp(p_to))]
+        if month_sel != "All months":
+            ptx = ptx[ptx["Month"] == month_sel]
+        st.markdown(f"**Showing {month_sel}: {p_from:%d %b %Y} to {p_to:%d %b %Y}** (same Month and Date range as the sidebar)")
         if ptx.empty:
-            st.info("No transactions for these filters.")
+            want = pd.Timestamp(month_sel + "-01").strftime("%b_%Y") if month_sel != "All months" else ""
+            st.info(f"No payment records in the monthly Excel files for {month_sel} "
+                    f"({p_from:%d %b} to {p_to:%d %b %Y}). "
+                    f"Months found in the Excel files: {', '.join(pmonths)}."
+                    + (f" Check that {want}_All_locations_by_Tax.xlsx exists and has rows for these dates." if want else ""))
         else:
-            q_min, q_max = ptx["Date"].min().date(), ptx["Date"].max().date()
-            p_from, p_to = (st.slider("Payment date range", min_value=q_min, max_value=q_max, value=(q_min, q_max),
-                                      format="DD-MMM-YYYY") if q_min < q_max else (q_min, q_max))
-            ptx = ptx[(ptx["Date"] >= pd.Timestamp(p_from)) & (ptx["Date"] <= pd.Timestamp(p_to))]
-
             pay = ptx.groupby("paymentMethod").agg(Sales=("Sales", "sum"), Orders=("Orders", "sum"), Tax=("Tax", "sum"))
             pay = pay.sort_values("Sales", ascending=False)
             p_sales, p_orders, p_tax = pay["Sales"].sum(), pay["Orders"].sum(), pay["Tax"].sum()
@@ -713,20 +726,67 @@ with tabs["🗓️ Month comparison"]:
 # ═════════════════════════ Stock ═════════════════════════
 if stock is not None:
     with tabs["🏬 Stock"]:
-        st_f = stock[stock["Location"].isin(loc_sel)]
+        sf = stock[stock["Location"].isin(loc_sel)]
         if prod_q:
-            st_f = st_f[st_f["Product Name"].str.contains(prod_q, case=False, na=False)]
-        st.caption("Stock figures come from the latest stock report file for each location.")
-        c = st.columns(3)
-        card(c[0], "Stock at cost", f"{st_f['TotalCost'].sum():,.0f}", "", "#e8590c")
-        card(c[1], "Stock at sale value", f"{st_f['TotalValue'].sum():,.0f}", "", "#1f77b4")
-        card(c[2], "Zero / negative stock", f"{(st_f['CurrentStock'] <= 0).sum():,}", "products", "#c0392b")
-        by_l = st_f.groupby("Location", as_index=False).agg(StockCost=("TotalCost", "sum"), StockValue=("TotalValue", "sum"))
-        st.plotly_chart(px.bar(by_l, x="Location", y=["StockCost", "StockValue"], barmode="group"), width="stretch")
-        st.markdown("**Top 30 products by stock value**")
-        st.dataframe(fmt_table(st_f.sort_values("TotalValue", ascending=False).head(30)[
-            ["Location", "Product Name", "CurrentStock", "CostPrice", "SalePrice", "TotalCost", "TotalValue"]]),
-            width="stretch", hide_index=True)
+            sf = sf[sf["Product Name"].str.contains(prod_q, case=False, na=False)]
+        if sf.empty:
+            st.info("No stock rows for these filters.")
+        else:
+            rd = sf.groupby("Location")["ReportDate"].max()
+            st.caption("Latest stock report per location: " + " · ".join(
+                f"{l} {d:%d %b %Y}" if pd.notna(d) else f"{l} (date unknown)" for l, d in rd.items())
+                + ". TotalCost and TotalValue are used exactly as exported by the stock report.")
+            s_cost, s_val = sf["TotalCost"].sum(), sf["TotalValue"].sum()
+            if not prod_q and len(stock_footer):
+                fo = stock_footer[stock_footer["Location"].isin(loc_sel)]
+                if len(fo):
+                    dc, dvv = s_cost - fo["ReportCost"].sum(), s_val - fo["ReportValue"].sum()
+                    if abs(dc) < 1 and abs(dvv) < 1:
+                        st.caption("✅ Totals match the stock reports' own Total row.")
+                    else:
+                        st.caption(f"⚠️ Differs from the stock reports' own Total row: cost {dc:,.2f}, value {dvv:,.2f}.")
+            k = st.columns(4)
+            card(k[0], "Stock at cost", f"{s_cost:,.2f}", "TotalCost", "#e8590c")
+            card(k[1], "Stock at sale value", f"{s_val:,.2f}", "TotalValue", "#1f77b4")
+            card(k[2], "Potential margin", f"{s_val - s_cost:,.2f}", f"{pct(s_val - s_cost, s_val):.1f}% of sale value", "#2ca02c")
+            card(k[3], "Products in stock", f"{(sf['TotalStock'] > 0).sum():,}", f"of {len(sf):,} products listed", "#7b4fbf")
+            k2 = st.columns(4)
+            card(k2[0], "Current Stock (units)", f"{sf['CurrentStock'].sum():,.0f}", "CurrentStock", "#17a2b8")
+            card(k2[1], "Current Volume", f"{sf['CurrentVolume'].sum():,.0f}", "CurrentVolume", "#34495e")
+            card(k2[2], "Total Stock", f"{sf['TotalStock'].sum():,.2f}", "TotalStock", "#6c757d")
+            card(k2[3], "Out of stock / negative", f"{(sf['CurrentStock'] == 0).sum():,} / {(sf['CurrentStock'] < 0).sum():,}",
+                 "CurrentStock = 0 / below 0", "#c0392b")
+
+            def stock_summary(df, by):
+                g = df.groupby(by).agg(Products=("Product Name", "count"), CurrentStock=("CurrentStock", "sum"),
+                                       CurrentVolume=("CurrentVolume", "sum"), TotalStock=("TotalStock", "sum"),
+                                       TotalCost=("TotalCost", "sum"), TotalValue=("TotalValue", "sum")).reset_index()
+                g["PotentialMargin"] = g["TotalValue"] - g["TotalCost"]
+                g["MarginPct"] = [pct(m_, v_) for m_, v_ in zip(g["PotentialMargin"], g["TotalValue"])]
+                g = g.sort_values("TotalValue", ascending=False)
+                return with_total(g, by, lambda r: r.update(MarginPct=pct(r["PotentialMargin"], r["TotalValue"])))
+
+            st.markdown("**By location**")
+            by_loc = stock_summary(sf, "Location")
+            st.plotly_chart(px.bar(sf.groupby("Location", as_index=False)[["TotalCost", "TotalValue"]].sum(),
+                                   x="Location", y=["TotalCost", "TotalValue"], barmode="group"), width="stretch")
+            st.dataframe(fmt_table(by_loc), width="stretch", hide_index=True)
+            st.markdown("**By category** (ranked by TotalValue)")
+            st.dataframe(fmt_table(stock_summary(sf, "CategoryName")), width="stretch", hide_index=True)
+            st.markdown("**Top 30 products by TotalValue**")
+            cols_ = ["Location", "Product Name", "CategoryName", "CurrentStock", "CurrentVolume", "TotalStock",
+                     "CostPrice", "SalePrice", "TotalCost", "TotalValue"]
+            st.dataframe(fmt_table(sf.sort_values("TotalValue", ascending=False).head(30)[cols_]),
+                         width="stretch", hide_index=True)
+            neg = sf[sf["CurrentStock"] < 0].sort_values("CurrentStock")
+            with st.expander(f"Negative stock ({len(neg):,} products) - usually unrecorded deliveries or transfers"):
+                st.dataframe(fmt_table(neg[cols_]) if not neg.empty else pd.DataFrame({"": ["None"]}),
+                             width="stretch", hide_index=True)
+            st.download_button("Download stock tables (Excel)",
+                               to_excel({"By location": by_loc, "By category": stock_summary(sf, "CategoryName"),
+                                         "All products": sf[cols_]}),
+                               file_name="pesco_stock.xlsx",
+                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 # ═════════════════════════ Export ═════════════════════════
 with tabs["⬇️ Export"]:
