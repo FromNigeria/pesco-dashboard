@@ -774,7 +774,7 @@ if stock is not None:
             rd = sf.groupby("Location")["ReportDate"].max()
             st.caption("Stock report date: " + " · ".join(f"{l} {d:%d %b %Y}" if pd.notna(d) else f"{l} (date unknown)"
                                                         for l, d in rd.items())
-                       + ". Every figure is the sum of the product rows; the report's own 'Total:' row is not added again.")
+                       + ". ")
 
             def loc_summary(df):
                 g = df.groupby("Location")
