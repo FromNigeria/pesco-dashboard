@@ -256,6 +256,14 @@ def load_tx(signature: str):
     return g, log, quality
 
 
+def stock_location(name) -> str:
+    low = str(name).strip(" ,").lower()
+    for key, val in LOCATION_FIX.items():
+        if key in low:
+            return val
+    return str(name).strip(" ,").title()
+
+
 STOCK_NUM = ["CurrentStock", "CurrentVolume", "TotalStock", "CostPrice", "SalePrice", "TotalCost", "TotalValue", "Margin"]
 
 
@@ -284,10 +292,10 @@ def load_stock(signature: str):
         is_total = st_df["Product Name"].astype(str).str.contains("TOTAL:", case=False, na=False)
         if is_total.any():  # the report's own "Total:" row, kept only to cross-check our sums
             ft = st_df[is_total].iloc[-1]
-            footers.append({"Location": clean_location(folder.name), "ReportCost": float(to_num(pd.Series([ft.get("TotalCost")])).iloc[0]),
+            footers.append({"Location": stock_location(folder.name), "ReportCost": float(to_num(pd.Series([ft.get("TotalCost")])).iloc[0]),
                             "ReportValue": float(to_num(pd.Series([ft.get("TotalValue")])).iloc[0])})
         st_df = st_df[~is_total].copy()
-        st_df["Location"] = clean_location(folder.name)
+        st_df["Location"] = stock_location(folder.name)
         st_df["Product Name"] = clean_names(st_df["Product Name"])
         st_df["CategoryName"] = (st_df["CategoryName"].fillna("Uncategorised").astype(str).str.strip().str.title()
                                  if "CategoryName" in st_df.columns else "Uncategorised")
@@ -608,7 +616,7 @@ with tabs["💳 Payment methods"]:
             k = st.columns(4)
             card(k[0], "Total Sales (all methods)", f"{p_sales:,.0f}", "Sum of the payment methods", "#1f77b4")
             card(k[1], "Orders", f"{p_orders:,.0f}", "Transactions", "#34495e")
-            card(k[2], "Total Tax", f"{p_tax:,.2f}", "From the Excel files", "#c0392b")
+            card(k[2], "Total Tax", f"{p_tax:,.0f}", "From the Excel files", "#c0392b")
             card(k[3], "Sales per Order", f"{(p_sales / p_orders if p_orders else 0):,.0f}", "Sales / Orders", "#6c757d")
 
             st.markdown('<div class="kpi-head">Sales by payment method</div>', unsafe_allow_html=True)
@@ -764,58 +772,102 @@ if stock is not None:
             st.info("No stock rows for these filters.")
         else:
             rd = sf.groupby("Location")["ReportDate"].max()
-            st.caption("Latest stock report per location: " + " · ".join(
-                f"{l} {d:%d %b %Y}" if pd.notna(d) else f"{l} (date unknown)" for l, d in rd.items())
-                + ". TotalCost and TotalValue are used exactly as exported by the stock report.")
-            s_cost, s_val = sf["TotalCost"].sum(), sf["TotalValue"].sum()
-            if not prod_q and len(stock_footer):
-                fo = stock_footer[stock_footer["Location"].isin(loc_sel)]
-                if len(fo):
-                    dc, dvv = s_cost - fo["ReportCost"].sum(), s_val - fo["ReportValue"].sum()
-                    if abs(dc) < 1 and abs(dvv) < 1:
-                        st.caption("✅ Totals match the stock reports' own Total row.")
-                    else:
-                        st.caption(f"⚠️ Differs from the stock reports' own Total row: cost {dc:,.2f}, value {dvv:,.2f}.")
+            st.caption("Stock report date: " + " · ".join(f"{l} {d:%d %b %Y}" if pd.notna(d) else f"{l} (date unknown)"
+                                                        for l, d in rd.items())
+                       + ". Every figure is the sum of the product rows; the report's own 'Total:' row is not added again.")
+
+            def loc_summary(df):
+                g = df.groupby("Location")
+                out = pd.DataFrame({
+                    "Unique Products": g["Product Name"].nunique(),
+                    "In Stock (>0)": g["CurrentStock"].apply(lambda x: int((x > 0).sum())),
+                    "Zero Stock": g["CurrentStock"].apply(lambda x: int((x == 0).sum())),
+                    "Negative Stock": g["CurrentStock"].apply(lambda x: int((x < 0).sum())),
+                    "CurrentStock": g["CurrentStock"].sum(), "CurrentVolume": g["CurrentVolume"].sum(),
+                    "TotalStock": g["TotalStock"].sum(), "TotalCost": g["TotalCost"].sum(),
+                    "TotalValue": g["TotalValue"].sum(), "Margin": g["Margin"].sum()}).reset_index()
+                ng = df[df["CurrentStock"] < 0].groupby("Location")
+                out["Negative Stock Margin"] = out["Location"].map(ng["Margin"].sum()).fillna(0)
+                out["Negative Stock Value"] = out["Location"].map(ng["TotalValue"].sum()).fillna(0)
+                out["MarginPct"] = [pct(m_, v_) for m_, v_ in zip(out["Margin"], out["TotalValue"])]
+                order = ["Location", "Unique Products", "In Stock (>0)", "Zero Stock", "Negative Stock", "CurrentStock",
+                         "CurrentVolume", "TotalStock", "TotalCost", "TotalValue", "Margin", "MarginPct",
+                         "Negative Stock Margin", "Negative Stock Value"]
+                return out[order]
+
+            summ = loc_summary(sf)
+            s_cost, s_val, s_margin = sf["TotalCost"].sum(), sf["TotalValue"].sum(), sf["Margin"].sum()
+
+            st.markdown('<div class="kpi-head">Stock value by location (TotalValue)</div>', unsafe_allow_html=True)
+            lc = st.columns(max(len(summ), 1))
+            for i, r in summ.reset_index(drop=True).iterrows():
+                card(lc[i % len(lc)], r["Location"], f"{r['TotalValue']:,.0f}",
+                     f"{r['Unique Products']:,.0f} unique · {r['Zero Stock']:,.0f} zero · {r['Negative Stock']:,.0f} negative",
+                     LOCATION_COLORS.get(r["Location"], "#6c757d"))
+
+            st.markdown('<div class="kpi-head">All selected locations</div>', unsafe_allow_html=True)
             k = st.columns(4)
-            card(k[0], "Stock at cost", f"{s_cost:,.2f}", "TotalCost", "#e8590c")
-            card(k[1], "Stock at sale value", f"{s_val:,.2f}", "TotalValue", "#1f77b4")
-            card(k[2], "Potential margin", f"{s_val - s_cost:,.2f}", f"{pct(s_val - s_cost, s_val):.1f}% of sale value", "#2ca02c")
-            card(k[3], "Products in stock", f"{(sf['TotalStock'] > 0).sum():,}", f"of {len(sf):,} products listed", "#7b4fbf")
+            card(k[0], "Stock Value (TotalValue)", f"{s_val:,.0f}", "At sale price", "#1f77b4")
+            card(k[1], "Stock Cost (TotalCost)", f"{s_cost:,.0f}", "At cost price", "#e8590c")
+            card(k[2], "Stock Margin", f"{s_margin:,.0f}", f"{pct(s_margin, s_val):.1f}% of stock value", "#2ca02c")
+            card(k[3], "Unique Products", f"{sf['Product Name'].nunique():,}", "Different product names", "#7b4fbf")
             k2 = st.columns(4)
-            card(k2[0], "Current Stock (units)", f"{sf['CurrentStock'].sum():,.0f}", "CurrentStock", "#17a2b8")
-            card(k2[1], "Current Volume", f"{sf['CurrentVolume'].sum():,.0f}", "CurrentVolume", "#34495e")
-            card(k2[2], "Total Stock", f"{sf['TotalStock'].sum():,.2f}", "TotalStock", "#6c757d")
-            card(k2[3], "Out of stock / negative", f"{(sf['CurrentStock'] == 0).sum():,} / {(sf['CurrentStock'] < 0).sum():,}",
-                 "CurrentStock = 0 / below 0", "#c0392b")
+            card(k2[0], "In Stock (CurrentStock > 0)", f"{(sf['CurrentStock'] > 0).sum():,}", "products", "#17a2b8")
+            card(k2[1], "Zero Stock (CurrentStock = 0)", f"{(sf['CurrentStock'] == 0).sum():,}", "products", "#6c757d")
+            negm = sf[sf["CurrentStock"] < 0]
+            card(k2[2], "Negative Stock (CurrentStock < 0)", f"{len(negm):,}", f"margin {negm['Margin'].sum():,.0f} · value {negm['TotalValue'].sum():,.0f}", "#c0392b")
+            card(k2[3], "Current Stock Units", f"{sf['CurrentStock'].sum():,.0f}", f"Volume {sf['CurrentVolume'].sum():,.0f} · TotalStock {sf['TotalStock'].sum():,.0f}", "#34495e")
+            k3 = st.columns(4)
+            card(k3[0], "In stock, no sale price", f"{((sf['CurrentStock'] > 0) & (sf['SalePrice'] <= 0)).sum():,}", "SalePrice is 0 or blank", "#d4a017")
+            card(k3[1], "In stock, no cost price", f"{((sf['CurrentStock'] > 0) & (sf['CostPrice'] <= 0)).sum():,}", "CostPrice is 0 or blank", "#d4a017")
+            card(k3[2], "Below-cost items", f"{(sf['Margin'] < 0).sum():,}", "Margin < 0", "#c0392b")
+            card(k3[3], "Top 10 share of value", f"{pct(sf.nlargest(10, 'TotalValue')['TotalValue'].sum(), s_val):.1f}%", "Ten highest TotalValue products", "#8b5cf6")
 
-            def stock_summary(df, by):
-                g = df.groupby(by).agg(Products=("Product Name", "count"), CurrentStock=("CurrentStock", "sum"),
-                                       CurrentVolume=("CurrentVolume", "sum"), TotalStock=("TotalStock", "sum"),
-                                       TotalCost=("TotalCost", "sum"), TotalValue=("TotalValue", "sum")).reset_index()
-                g["PotentialMargin"] = g["TotalValue"] - g["TotalCost"]
-                g["MarginPct"] = [pct(m_, v_) for m_, v_ in zip(g["PotentialMargin"], g["TotalValue"])]
-                g = g.sort_values("TotalValue", ascending=False)
-                return with_total(g, by, lambda r: r.update(MarginPct=pct(r["PotentialMargin"], r["TotalValue"])))
+            st.markdown("**Summary by location**")
+            st.plotly_chart(px.bar(summ, x="Location", y=["TotalCost", "TotalValue"], barmode="group"), width="stretch")
+            summ_tot = with_total(summ, "Location", lambda r: r.update(MarginPct=pct(r["Margin"], r["TotalValue"])))
+            st.dataframe(fmt_table(summ_tot), width="stretch", hide_index=True)
 
-            st.markdown("**By location**")
-            by_loc = stock_summary(sf, "Location")
-            st.plotly_chart(px.bar(sf.groupby("Location", as_index=False)[["TotalCost", "TotalValue"]].sum(),
-                                   x="Location", y=["TotalCost", "TotalValue"], barmode="group"), width="stretch")
-            st.dataframe(fmt_table(by_loc), width="stretch", hide_index=True)
+            # validation against each report's own "Total:" row
+            chk = summ[["Location", "TotalCost", "TotalValue"]].rename(columns={"TotalCost": "Cost (sum of products)", "TotalValue": "Value (sum of products)"})
+            fo = stock_footer.rename(columns={"ReportCost": "Cost (report Total row)", "ReportValue": "Value (report Total row)"})
+            chk = chk.merge(fo, on="Location", how="left")
+            chk["Cost difference"] = chk["Cost (sum of products)"] - chk["Cost (report Total row)"]
+            chk["Value difference"] = chk["Value (sum of products)"] - chk["Value (report Total row)"]
+            chk = chk[["Location", "Value (sum of products)", "Value (report Total row)", "Value difference",
+                       "Cost (sum of products)", "Cost (report Total row)", "Cost difference"]]
+            st.markdown("**Check: product sums vs the report's own Total row** (differences should be 0)")
+            st.dataframe(fmt_table(with_total(chk, "Location")), width="stretch", hide_index=True)
+            st.caption("Note: adding up the whole TotalValue column of a stock file in Excel counts the 'Total:' row a second time "
+                       "and doubles the figure. Use the product rows only.")
+
+            def cat_summary(df):
+                c_ = df.groupby("CategoryName").agg(Products=("Product Name", "count"), TotalCost=("TotalCost", "sum"),
+                                                   TotalValue=("TotalValue", "sum"), Margin=("Margin", "sum")).reset_index()
+                c_["MarginPct"] = [pct(m_, v_) for m_, v_ in zip(c_["Margin"], c_["TotalValue"])]
+                c_ = c_.sort_values("TotalValue", ascending=False)
+                return with_total(c_, "CategoryName", lambda r: r.update(MarginPct=pct(r["Margin"], r["TotalValue"])))
+
             st.markdown("**By category** (ranked by TotalValue)")
-            st.dataframe(fmt_table(stock_summary(sf, "CategoryName")), width="stretch", hide_index=True)
+            cats = cat_summary(sf)
+            st.dataframe(fmt_table(cats), width="stretch", hide_index=True)
+
+            cols_ = (["Location"] if len(loc_sel) > 1 else []) + ["Product Name", "CategoryName", "CurrentStock", "CurrentVolume",
+                                                                  "TotalStock", "CostPrice", "SalePrice", "TotalCost", "TotalValue", "Margin"]
             st.markdown("**Top 30 products by TotalValue**")
-            cols_ = ["Location", "Product Name", "CategoryName", "CurrentStock", "CurrentVolume", "TotalStock",
-                     "CostPrice", "SalePrice", "TotalCost", "TotalValue"]
             st.dataframe(fmt_table(sf.sort_values("TotalValue", ascending=False).head(30)[cols_]),
                          width="stretch", hide_index=True)
             neg = sf[sf["CurrentStock"] < 0].sort_values("CurrentStock")
-            with st.expander(f"Negative stock ({len(neg):,} products) - usually unrecorded deliveries or transfers"):
+            zero = sf[sf["CurrentStock"] == 0]
+            with st.expander(f"Negative stock: {len(neg):,} products (usually unrecorded deliveries or transfers)"):
                 st.dataframe(fmt_table(neg[cols_]) if not neg.empty else pd.DataFrame({"": ["None"]}),
                              width="stretch", hide_index=True)
+            with st.expander(f"Zero stock: {len(zero):,} products"):
+                st.dataframe(fmt_table(zero[cols_]) if not zero.empty else pd.DataFrame({"": ["None"]}),
+                             width="stretch", hide_index=True)
             st.download_button("Download stock tables (Excel)",
-                               to_excel({"By location": by_loc, "By category": stock_summary(sf, "CategoryName"),
-                                         "All products": sf[cols_]}),
+                               to_excel({"By location": summ_tot, "Check vs report total": chk, "By category": cats,
+                                         "All products": sf[cols_], "Negative stock": neg[cols_], "Zero stock": zero[cols_]}),
                                file_name="pesco_stock.xlsx",
                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
